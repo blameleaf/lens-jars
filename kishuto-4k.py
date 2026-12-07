@@ -135,6 +135,7 @@ class Spider(BaseSpider):
         self._match_cache = {}
         self._cat_cache = None
         self._cat_cache_at = 0.0
+        self._cat_retried = {}
         self._warmed = False
         self._cache_lock = threading.RLock()
 
@@ -159,16 +160,34 @@ class Spider(BaseSpider):
         if not self._warmed:
             self._warmed = True
             try:
-                threading.Thread(target=self._warmup, daemon=True).start()
+                self._warm_thread = threading.Thread(target=self._warmup, daemon=True)
+                self._warm_thread.start()
+            except Exception:
+                self._warm_thread = None
+        return None
+
+    def _wait_warm(self, timeout=6.0):
+        th = getattr(self, "_warm_thread", None)
+        if th is not None and th.is_alive():
+            try:
+                th.join(timeout)
             except Exception:
                 pass
-        return None
 
     def _warmup(self):
         def probe(tag):
             try:
                 if self._source(tag) is not None:
                     self._call(tag, "searchContent", "电影", True, "1")
+                    if tag == "jn":
+                        # 预热分类路径：橘汁首调分类常返回空壳，
+                        # 提前探一次让首屏分类请求直接有数据。
+                        home = self._call(tag, "homeContent", False)
+                        if isinstance(home, dict):
+                            for c in _as_list(home.get("class"))[:6]:
+                                if isinstance(c, dict) and c.get("type_id"):
+                                    self._call(tag, "categoryContent",
+                                               str(c.get("type_id")), 1, False, {})
             except Exception:
                 pass
         threads = []
@@ -412,9 +431,30 @@ class Spider(BaseSpider):
                    if self._canon_cat(n) in self._VOD_CATS]
         actual, maj_id = {}, {}
         if targets:
-            jobs = [(t, (lambda t=t: self._call("jn", "categoryContent", t, 1, False, {})))
-                    for t, _ in targets]
-            got = self._fanout(jobs, 4.0)
+            # 等预热完成再探活：橘汁会话未建立时分类首调全是空壳，
+            # 探活误判会让映射退回原样（错位上屏）。
+            self._wait_warm(6.0)
+            got = {}
+            pending = [t for t, _ in targets]
+            for round_no in range(3):
+                jobs = [(t, (lambda t=t: self._call("jn", "categoryContent", t, 1, False, {})))
+                        for t in pending]
+                got_round = self._fanout(jobs, 4.0)
+                still_empty = []
+                for t in pending:
+                    data = got_round.get(t)
+                    if isinstance(data, dict) and _as_list(data.get("list")):
+                        got[t] = data
+                    else:
+                        still_empty.append(t)
+                pending = still_empty
+                if not pending:
+                    break
+                if round_no < 2:
+                    try:
+                        time.sleep(0.8)
+                    except Exception:
+                        pass
             for t, _ in targets:
                 data = got.get(t)
                 items = _as_list(data.get("list")) if isinstance(data, dict) else []
@@ -538,6 +578,15 @@ class Spider(BaseSpider):
         # 橘汁作为主线路：首页分类只展示橘汁实际提供的分类，
         # 不在分类名前追加“橘汁/小山/米诺”等线路来源名称。
         data = self._call("jn", "homeContent", bool(filter))
+        if not (isinstance(data, dict) and _as_list(data.get("class"))):
+            # 首调空壳时重试一次（与 categoryContent 首调重试同口径）。
+            try:
+                time.sleep(0.3)
+            except Exception:
+                pass
+            retry = self._call("jn", "homeContent", bool(filter))
+            if isinstance(retry, dict) and _as_list(retry.get("class")):
+                data = retry
         classes, filters = [], {}
         seen = set()
         raw_classes = []
@@ -587,6 +636,30 @@ class Spider(BaseSpider):
         tag, raw_tid = self._unwrap_cat(tid)
         ext = extend if isinstance(extend, (dict, str)) else {}
         data = self._call(tag, "categoryContent", raw_tid, pg, filter, ext)
+        # 上游（橘汁）进程内首调常返回空壳列表，第二调才有数据；
+        # 首调为空时同进程内只重试一次，避免把空壳当有效结果上屏，
+        # 真空分类（短剧/漫剧后端无内容）重试一次后仍空则照常返回。
+        try:
+            page1 = int(pg or 1) == 1
+        except Exception:
+            page1 = False
+        if page1:
+            # 首调为空时重试（间隔递增），60 秒内同一分类只走一轮重试，
+            # 避免真空分类被反复请求；上游回暖后下一次刷新可再试。
+            last = self._cat_retried.get((tag, raw_tid), 0.0)
+            first_items = _as_list(data.get("list")) if isinstance(data, dict) else []
+            if not first_items and time.time() - last > 60:
+                self._cat_retried[(tag, raw_tid)] = time.time()
+                self._wait_warm(4.0)
+                for delay in (0.3, 0.8):
+                    try:
+                        time.sleep(delay)
+                    except Exception:
+                        pass
+                    retry = self._call(tag, "categoryContent", raw_tid, pg, filter, ext)
+                    if isinstance(retry, dict) and _as_list(retry.get("list")):
+                        data = retry
+                        break
         if not isinstance(data, dict):
             try:
                 page = max(1, int(pg or 1))
