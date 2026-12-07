@@ -101,6 +101,9 @@ class Spider(BaseSpider):
     FILL_MISSING = True
     FILL_MAX_MISSING_RATIO = 0.70
     # v2 (2026-12-07): 详情提速——跨源 fanout 早退、匹配缓存、后台预热。
+    # v3 (2026-12-07): 首页分类自愈——橘汁分类 id 与内容错位（电影显剧集、
+    # 动漫显直播等）时，按各分类实际返回内容（type_id/type_name/remarks
+    # 多数派）重建 id 映射，直播条目不进点播分类。
     DETAIL_WAIT = 6.0
     DETAIL_MIN_EXTRA = 3      # 已有 3 个外源贡献线路即可早退
     DETAIL_MIN_WAIT = 4.2     # 早退前至少等这么久，给慢源（片帝）留齐活时间
@@ -130,6 +133,8 @@ class Spider(BaseSpider):
         self._detail_cache = {}
         self._search_cache = {}
         self._match_cache = {}
+        self._cat_cache = None
+        self._cat_cache_at = 0.0
         self._warmed = False
         self._cache_lock = threading.RLock()
 
@@ -331,12 +336,211 @@ class Spider(BaseSpider):
             pass
         return None
 
+    # ---- 首页分类自愈（v3）----
+    _VOD_CATS = ("电影", "剧集", "动漫", "综艺", "短剧", "漫剧")
+    _SERIES_CATS = ("剧集", "动漫", "短剧", "漫剧")
+
+    def _canon_cat(self, name):
+        n = re.sub(r"\s+", "", str(name or "")).strip()
+        n = re.sub(r"^(米诺|片帝|河豚|橘汁|小山|咕噜)[·・：: _-]+", "", n)
+        if not n:
+            return ""
+        if "直播" in n or "频道" in n:
+            return "直播"
+        if "漫剧" in n:
+            return "漫剧"
+        if "短剧" in n:
+            return "短剧"
+        if "动漫" in n or "动画" in n or n.endswith("漫"):
+            return "动漫"
+        if "综艺" in n or "真人" in n or "脱口秀" in n:
+            return "综艺"
+        if "电视剧" in n or "剧集" in n or "连续剧" in n or n.endswith("剧"):
+            return "剧集"
+        if "电影" in n or "影片" in n or n.endswith("片"):
+            return "电影"
+        return n
+
+    def _item_signal(self, item):
+        tn = self._canon_cat(item.get("type_name") or item.get("type") or "")
+        if tn:
+            return tn
+        remarks = str(item.get("vod_remarks") or item.get("remarks") or "")
+        if "期" in remarks:
+            return "综艺"
+        if "集" in remarks:
+            return "剧集类"
+        return ""
+
+    def _probe_actual(self, items):
+        # 返回 (多数派 type_id, 多数派规范分类)；证据不足时为空串。
+        from collections import Counter
+        ids, sigs, total = Counter(), Counter(), 0
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            total += 1
+            iid = str(it.get("type_id") or "").strip()
+            if iid:
+                ids[iid] += 1
+            s = self._item_signal(it)
+            if s:
+                sigs[s] += 1
+        if total == 0:
+            return "", ""
+        maj_id = ""
+        if ids:
+            top_id, cnt = ids.most_common(1)[0]
+            if cnt >= max(2, total * 0.4):
+                maj_id = top_id
+        actual = ""
+        if sigs:
+            top, cnt = sigs.most_common(1)[0]
+            if cnt >= max(2, total * 0.4):
+                actual = top
+        return maj_id, actual
+
+    def _corrected_classes(self, raw_classes):
+        # raw_classes: [(raw_tid, display_name)] -> [(call_tid, display_name, orig_tid)]
+        # 橘汁分类 id 与内容错位时，按各分类实际返回内容重建映射；
+        # 探活失败或证据不足时原样返回，绝不比现状更差。
+        key = tuple(t for t, _ in raw_classes)
+        now = time.time()
+        if self._cat_cache and self._cat_cache[0] == key and now - self._cat_cache_at < 1800:
+            return list(self._cat_cache[1])
+        targets = [(t, n) for t, n in raw_classes
+                   if self._canon_cat(n) in self._VOD_CATS]
+        actual, maj_id = {}, {}
+        if targets:
+            jobs = [(t, (lambda t=t: self._call("jn", "categoryContent", t, 1, False, {})))
+                    for t, _ in targets]
+            got = self._fanout(jobs, 4.0)
+            for t, _ in targets:
+                data = got.get(t)
+                items = _as_list(data.get("list")) if isinstance(data, dict) else []
+                maj_id[t], actual[t] = self._probe_tid(t, items)
+        mapping, used = {}, set()
+        # 1) id 对齐：分类 tid 应等于其内容多数派 type_id。
+        for t, _ in targets:
+            for t2 in maj_id:
+                if t2 not in used and maj_id[t2] and maj_id[t2] == t:
+                    mapping[t] = t2
+                    used.add(t2)
+                    break
+        # 2) 规范分类精确对齐。
+        for t, n in targets:
+            if t in mapping:
+                continue
+            c = self._canon_cat(n)
+            for t2, a in actual.items():
+                if t2 not in used and a == c:
+                    mapping[t] = t2
+                    used.add(t2)
+                    break
+        # 3) 剧集类歧义（只有「集」信号）：剩余剧集类分类按原顺序分配。
+        rem_classes = [t for t, n in targets
+                       if t not in mapping and self._canon_cat(n) in self._SERIES_CATS]
+        rem_tids = [t for t, _ in targets
+                    if t not in used and actual.get(t) == "剧集类"]
+        for t, t2 in zip(rem_classes, rem_tids):
+            mapping[t] = t2
+            used.add(t2)
+        # 4) 单集类（演职员未知的单集条目）：优先归动漫/漫剧/短剧，
+        #    真电影已在第 2 步凭真实演职员精确对齐。
+        name_of = dict(targets)
+        rem_single = [t for t, n in targets
+                      if t not in mapping and self._canon_cat(n) in ("动漫", "漫剧", "短剧", "电影")]
+        rem_single.sort(key=lambda t: 1 if self._canon_cat(name_of[t]) == "电影" else 0)
+        rem_single_tids = [t for t, _ in targets
+                           if t not in used and actual.get(t) == "单集类"]
+        for t, t2 in zip(rem_single, rem_single_tids):
+            mapping[t] = t2
+            used.add(t2)
+        out = []
+        for t, n in raw_classes:
+            c = self._canon_cat(n)
+            if c == "直播":
+                continue
+            if c not in self._VOD_CATS:
+                out.append((t, n, t))
+                continue
+            call_tid = mapping.get(t, t)
+            a = actual.get(call_tid, "")
+            if a == "直播":
+                continue
+            # 无匹配且自身内容已证属其他分类：宁可不展示该分类，不许错位展示。
+            if t not in mapping and a and a != c and not (a == "剧集类" and c in self._SERIES_CATS):
+                continue
+            out.append((call_tid, n, t))
+        if not out:
+            out = [(t, n, t) for t, n in raw_classes]
+        self._cat_cache = (key, list(out))
+        self._cat_cache_at = now
+        return out
+
+    def _is_live_item(self, item):
+        if self._canon_cat(item.get("type_name") or item.get("type") or "") == "直播":
+            return True
+        name = str(item.get("vod_name") or item.get("name") or "")
+        if re.search(r"直播|频道|CCTV|卫视", name):
+            return True
+        pic = str(item.get("vod_pic") or item.get("pic") or "").strip()
+        remarks = str(item.get("vod_remarks") or item.get("remarks") or "").strip()
+        return ("123pan" in pic) and (not remarks)
+
+    def _probe_tid(self, tid, items):
+        # 列表信号不足时（橘汁列表无 type_name/type_id），用直播多数派与
+        # 详情集数结构补判定：多集=剧集类、单集=电影。
+        maj_id, actual = self._probe_actual(items)
+        if actual:
+            return maj_id, actual
+        if not items:
+            return maj_id, ""
+        live = sum(1 for i in items if isinstance(i, dict) and self._is_live_item(i))
+        if live >= max(2, len(items) * 0.5):
+            return maj_id, "直播"
+        counts = []
+        actor_real = False
+        for it in items[:2]:
+            if not isinstance(it, dict):
+                continue
+            vid = str(it.get("vod_id") or "")
+            if not vid:
+                continue
+            det = self._call("jn", "detailContent", [vid]) or {}
+            lst = det.get("list") or []
+            if not lst or not isinstance(lst[0], dict):
+                continue
+            x = lst[0]
+            if "直播" in str(x.get("vod_play_from") or ""):
+                return maj_id, "直播"
+            if "期" in str(x.get("vod_remarks") or ""):
+                return maj_id, "综艺"
+            actor = str(x.get("vod_actor") or "").strip()
+            if actor and actor != "未知":
+                actor_real = True
+            best = 0
+            for src in str(x.get("vod_play_url") or "").split("$$$"):
+                eps = [e for e in src.split("#") if e.strip()]
+                best = max(best, len(eps))
+            if best:
+                counts.append(best)
+        if counts:
+            if max(counts) >= 3:
+                return maj_id, "剧集类"
+            if max(counts) == 1:
+                # 单集条目：有真实演职员才判电影；演职员未知的是动漫/漫剧类
+                # 单集形态，交由分配阶段按剩余分类归位。
+                return maj_id, "电影" if actor_real else "单集类"
+        return maj_id, ""
+
     def homeContent(self, filter=False):
         # 橘汁作为主线路：首页分类只展示橘汁实际提供的分类，
         # 不在分类名前追加“橘汁/小山/米诺”等线路来源名称。
         data = self._call("jn", "homeContent", bool(filter))
         classes, filters = [], {}
         seen = set()
+        raw_classes = []
         if isinstance(data, dict):
             for c in _as_list(data.get("class")):
                 if not isinstance(c, dict):
@@ -351,10 +555,16 @@ class Spider(BaseSpider):
                 if not key or key in seen:
                     continue
                 seen.add(key)
-                classes.append({"type_id": self._wrap_cat("jn", tid),
-                                "type_name": name})
-                if isinstance(data.get("filters"), dict) and tid in data["filters"]:
-                    filters[self._wrap_cat("jn", tid)] = data["filters"][tid]
+                raw_classes.append((tid, name))
+        raw_filters = data.get("filters") if isinstance(data, dict) else None
+        for call_tid, name, orig_tid in self._corrected_classes(raw_classes):
+            wrapped = self._wrap_cat("jn", call_tid)
+            classes.append({"type_id": wrapped, "type_name": name})
+            if isinstance(raw_filters, dict):
+                if call_tid in raw_filters:
+                    filters[wrapped] = raw_filters[call_tid]
+                elif orig_tid in raw_filters:
+                    filters[wrapped] = raw_filters[orig_tid]
         return {"class": classes, "filters": filters}
 
     def homeVideoContent(self):
@@ -388,6 +598,8 @@ class Spider(BaseSpider):
         items = []
         for item in _as_list(data.get("list")):
             if isinstance(item, dict):
+                if self._is_live_item(item):
+                    continue
                 self._seed_match(tag, item)
                 x = dict(item)
                 x["vod_id"] = self._wrap_vid(tag, x.get("vod_id"))
