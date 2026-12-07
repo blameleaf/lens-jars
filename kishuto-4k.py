@@ -63,6 +63,14 @@ def _b64e(obj):
     raw = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
+def _b64s(s):
+    return base64.urlsafe_b64encode(str(s).encode("utf-8")).decode("ascii").rstrip("=")
+
+def _b64u(s):
+    raw = str(s or "")
+    raw += "=" * (-len(raw) % 4)
+    return base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8", "replace")
+
 def _b64d(s):
     s = str(s or "")
     s += "=" * ((4 - len(s) % 4) % 4)
@@ -110,23 +118,33 @@ class Spider(BaseSpider):
     # v7 (2026-12-07): 首页提速——河豚握手（boot+RSA）只做一次并与预热
     # 并行、首页/分类请求单飞合并、河豚首页慢时先用静态分类+探活出首屏
     # （真实分类与筛选后台补齐）、推荐早退并封顶。
-    MAIN_TAG = "ht"
-    FALLBACK_TAG = "jn"
-    HOME_BUDGET = 1.6         # 等河豚真实分类的预算，超时走静态分类快路
+    # v8 (2026-12-07): 详情与播放提速——详情早退门槛下调、线路按可播性
+    # 排序、播放地址先探活再上屏（死链自动换线）、伪装 m3u8 走本地代理
+    # 还原播放列表、伪装 MP4 补扩展名标记。主线路换咕噜（分类对齐、
+    # 解析快），首页新增「热门推荐」聚合分类；咕噜为空回退河豚、再回退橘汁。
+    MAIN_TAG = "gg"
+    FALLBACK_TAG = "ht"
+    HOME_BUDGET = 2.2         # 等主接口真实分类的预算，超时走静态分类快路
     CAT_CACHE_TTL = 300
     HOME_VIDEO_CAP = 48
-    # 河豚源自身在分类接口为空时用的静态分类，与实测一致。
-    STATIC_CLASSES = (("21", "电影"), ("22", "剧集"), ("25", "动漫"),
-                      ("26", "综艺"), ("27", "短剧"), ("28", "漫剧"),
-                      ("29", "直播"), ("30", "纪录片"))
-    DETAIL_WAIT = 6.0
-    DETAIL_MIN_EXTRA = 3      # 已有 3 个外源贡献线路即可早退
-    DETAIL_MIN_WAIT = 4.2     # 早退前至少等这么久，给慢源（片帝）留齐活时间
+    HOT_TID = "__hot__"
+    HOT_CACHE_TTL = 180
+    PLAY_PROBE_TIMEOUT = 2.2
+    PLAY_PROBE_BUDGET = 5.0
+    # 线路可播性排序（实测：米诺解析最快且为标准 m3u8，橘汁/片帝解析慢）。
+    PLAY_RANK = {"mino": 0, "ht": 1, "gg": 2, "jn": 3, "pd": 4, "sz": 5}
+    DISPLAY_NAMES = {"电视剧": "剧集"}
+    # 咕噜静态分类（与实测一致），真实分类慢时快路出首屏用。
+    STATIC_CLASSES = (("1", "电影"), ("2", "电视剧"), ("3", "综艺"),
+                      ("4", "动漫"), ("5", "短剧"), ("60", "直播"))
+    DETAIL_WAIT = 5.0
+    DETAIL_MIN_EXTRA = 2      # 已有 2 个外源贡献线路即可早退
+    DETAIL_MIN_WAIT = 3.4     # 早退前至少等这么久，给慢源留齐活时间
     DETAIL_CACHE_TTL = 300
     MATCH_CACHE_TTL = 1800
     SEARCH_WAIT = 2.8
     HOME_WAIT = 3.0
-    PLAY_HEDGE_AT = 2.5
+    PLAY_HEDGE_AT = 2.0
     PLAY_TOTAL_WAIT = 7.5
 
     # 只放入已有经验明确判为假4K的常见线路名；未知线路不擅自拉黑。
@@ -158,6 +176,7 @@ class Spider(BaseSpider):
         self._cat_locks_lock = threading.Lock()
         self._ensure_lock = threading.Lock()
         self._main_ensured = threading.Event()
+        self._hot_cache = None
         self._main_warm_event = threading.Event()
         self._warmed = False
         self._cache_lock = threading.RLock()
@@ -199,9 +218,9 @@ class Spider(BaseSpider):
                 pass
 
     def _ensure_main(self):
-        # 河豚首次请求要付 boot 配置+RSA 握手（约 2.5s，含纯 Python RSA），
-        # 且其 _ensure 无锁：多线程同时首调会重复握手。这里只握手一次，
-        # 预热线程与首屏请求共享结果。
+        # 主接口首次请求要付初始化成本（咕噜首调约 3.5s、河豚 boot+RSA
+        # 约 2.5s），且源内无锁：多线程同时首调会重复初始化。这里只做
+        # 一次，预热线程与首屏请求共享结果。
         if self._main_ensured.is_set():
             return
         with self._ensure_lock:
@@ -212,6 +231,11 @@ class Spider(BaseSpider):
                 fn = getattr(ob, "_ensure", None)
                 if callable(fn):
                     fn()
+                else:
+                    # 无握手方法的源：用一次首页请求完成初始化并缓存结果。
+                    data = self._call(self.MAIN_TAG, "homeContent", False)
+                    if isinstance(data, dict) and _as_list(data.get("class")):
+                        self._home_cache[self.MAIN_TAG] = (time.time(), data)
             except Exception:
                 pass
             self._main_ensured.set()
@@ -262,16 +286,20 @@ class Spider(BaseSpider):
                 hit = self._cat_result_cache.get((tag, str(tid)))
                 if hit and time.time() - hit[0] < self.CAT_CACHE_TTL and _as_list(hit[1].get("list")):
                     return hit[1]
-            if tag == self.MAIN_TAG:
-                self._ensure_main()
+            if tag == self.MAIN_TAG and not self._main_ensured.is_set():
+                # 等主接口初始化，但不无限等：初始化慢时分类请求先行
+                # （源内会自行完成初始化，至多重复一次发现成本）。
+                self._main_ensured.wait(1.5)
             data = self._call(tag, "categoryContent", tid, pg, filter, ext)
             if cacheable and isinstance(data, dict) and _as_list(data.get("list")):
                 self._cat_result_cache[(tag, str(tid))] = (time.time(), data)
             return data
 
     def _static_filters(self, tid):
-        # 与河豚源 _filters 同构的静态筛选（其筛选本就是本地静态生成），
+        # 咕噜原生无筛选；河豚 tids 用其同构静态筛选（本就是本地静态生成），
         # 快路出首屏时筛选芯片不缺席。
+        if str(tid) not in ("21", "22", "25", "26", "27", "28", "29", "30"):
+            return []
         def opt(name, vals):
             return {"key": name, "name": name,
                     "value": [{"n": "全部", "v": ""}] + [{"n": v, "v": v} for v in vals]}
@@ -304,6 +332,11 @@ class Spider(BaseSpider):
                                     if isinstance(c, dict) and c.get("type_id")]
                             self._fanout(jobs, 3.0)
                         self._main_warm_event.set()
+                        # 热门推荐聚合列表后台备好，首屏分区直接出。
+                        try:
+                            self._hot_cards()
+                        except Exception:
+                            pass
                     self._call(tag, "searchContent", "电影", True, "1")
             except Exception:
                 if tag == self.MAIN_TAG:
@@ -508,6 +541,10 @@ class Spider(BaseSpider):
         remarks = str(item.get("vod_remarks") or item.get("remarks") or "")
         if "期" in remarks:
             return "综艺"
+        m = re.search(r"(\d+)\s*集", remarks)
+        if m:
+            # 「全1集」是单集形态，不许误判剧集类（咕噜电影备注即此类）。
+            return "剧集类" if int(m.group(1)) >= 2 else "单集类"
         if "集" in remarks:
             return "剧集类"
         return ""
@@ -555,7 +592,7 @@ class Spider(BaseSpider):
         if targets:
             # 探活走单飞分类请求：与预热探活合并为一次请求，会话未建立时
             # 单飞锁内先握手，不会把空壳当探活结果。
-            self._wait_warm(1.2)
+            self._wait_warm(0.6)
             warm_done = self._main_warm_event.is_set()
             got = {}
             pending = []
@@ -576,7 +613,7 @@ class Spider(BaseSpider):
                     break
                 jobs = [(t, (lambda t=t: self._cat_fetch(tag, t, 1, False, {})))
                         for t in pending]
-                got_round = self._fanout(jobs, 2.0)
+                got_round = self._fanout(jobs, 1.6)
                 still_empty = []
                 for t in pending:
                     data = got_round.get(t)
@@ -590,10 +627,19 @@ class Spider(BaseSpider):
                         time.sleep(0.5)
                     except Exception:
                         pass
+            # 逐分类判定并行：详情采样串行做会把首屏拖慢数秒。
+            probe_jobs = []
             for t, _ in targets:
                 data = got.get(t)
                 items = _as_list(data.get("list")) if isinstance(data, dict) else []
-                maj_id[t], actual[t] = self._probe_tid(t, items, tag)
+                probe_jobs.append((t, (lambda t=t, items=items: self._probe_tid(t, items, tag))))
+            probe_got = self._fanout(probe_jobs, 1.2)
+            for t, _ in targets:
+                res = probe_got.get(t)
+                if isinstance(res, tuple) and len(res) == 2:
+                    maj_id[t], actual[t] = res
+                else:
+                    maj_id[t], actual[t] = "", ""
         mapping, used = {}, set()
         # 1) id 对齐：分类 tid 应等于其内容多数派 type_id。
         for t, _ in targets:
@@ -602,6 +648,19 @@ class Spider(BaseSpider):
                     mapping[t] = t2
                     used.add(t2)
                     break
+        # 1.5) 身份优先：自身内容证据与自身分类相容时先自映射，
+        # 防止单集类/剧集类歧义把两个分类交叉错配（如咕噜电影↔短剧）。
+        for t, n in targets:
+            if t in mapping or t in used:
+                continue
+            c = self._canon_cat(n)
+            a = actual.get(t, "")
+            compatible = (a == c or maj_id.get(t) == t
+                          or (a == "剧集类" and c in self._SERIES_CATS)
+                          or (a == "单集类" and c in ("电影", "动漫", "漫剧", "短剧")))
+            if compatible:
+                mapping[t] = t
+                used.add(t)
         # 2) 规范分类精确对齐。
         for t, n in targets:
             if t in mapping:
@@ -649,8 +708,10 @@ class Spider(BaseSpider):
             out.append((call_tid, n, t))
         if not out:
             out = [(t, n, t) for t, n in raw_classes]
-        self._cat_cache = (key, list(out))
-        self._cat_cache_at = now
+        # 无任何探活证据时不缓存映射，下次调用重新探活。
+        if got:
+            self._cat_cache = (key, list(out))
+            self._cat_cache_at = now
         return out
 
     def _is_live_item(self, item):
@@ -711,13 +772,13 @@ class Spider(BaseSpider):
         return maj_id, ""
 
     def homeContent(self, filter=False):
-        # 河豚作为主接口：首页分类只展示河豚实际提供的分类，
-        # 不在分类名前追加“橘汁/小山/米诺”等线路来源名称。
-        # 河豚首页为空时回退橘汁，保证首页不空白。
-        got = self._home_from(self.MAIN_TAG, filter)
-        if got is None:
-            got = self._home_from(self.FALLBACK_TAG, filter)
-        return got if got is not None else {"class": [], "filters": {}}
+        # 咕噜作为主线路：首页分类以咕噜为准并置顶「热门推荐」聚合分类，
+        # 不在分类名前追加线路来源名称。咕噜为空回退河豚、再回退橘汁。
+        for tag in (self.MAIN_TAG, self.FALLBACK_TAG, "jn"):
+            got = self._home_from(tag, filter)
+            if got is not None:
+                return got
+        return {"class": [], "filters": {}}
 
     def _home_from(self, tag, filter=False):
         data = None
@@ -747,6 +808,7 @@ class Spider(BaseSpider):
                 continue
             # 防止上游本身带有来源前缀，首页只保留分类名称。
             name = re.sub(r"^(米诺|片帝|河豚|橘汁|小山|咕噜)[·・：: _-]+", "", name).strip()
+            name = self.DISPLAY_NAMES.get(name, name)
             key = re.sub(r"\\s+", "", name).lower()
             if not key or key in seen:
                 continue
@@ -763,17 +825,29 @@ class Spider(BaseSpider):
                     filters[wrapped] = raw_filters[call_tid]
                 elif orig_tid in raw_filters:
                     filters[wrapped] = raw_filters[orig_tid]
+        if tag == self.MAIN_TAG and classes:
+            hot = self._wrap_cat(tag, self.HOT_TID)
+            classes.insert(0, {"type_id": hot, "type_name": "热门推荐"})
+            filters[hot] = []
         return {"class": classes, "filters": filters} if classes else None
 
     def _home_static(self, tag):
         # 静态分类快路：探活对齐保证分区内容不串，探活结果同时填满分区缓存；
-        # 探活全空（主接口真挂了）则返回 None，由 homeContent 回退橘汁。
-        raw_classes = list(self.STATIC_CLASSES)
+        # 探活全空（主接口真挂了）则返回 None，由 homeContent 回退下一源。
+        raw_classes = [(self.HOT_TID, "热门推荐")] + [
+            (t, self.DISPLAY_NAMES.get(n, n)) for t, n in self.STATIC_CLASSES]
         corrected = self._corrected_classes(raw_classes, tag)
-        # 探活无任何证据（主接口真挂了）时不硬撑静态分类，交回退路径。
+        # 探活无任何证据时先等主接口初始化完成再探一轮（初始化竞态下
+        # 首轮分类请求可能全空），仍无证据才交回退路径。
         alive = any(
             (hit := self._cat_result_cache.get((tag, t))) and _as_list(hit[1].get("list"))
             for t, _ in raw_classes)
+        if not alive:
+            self._main_ensured.wait(4.0)
+            corrected = self._corrected_classes(raw_classes, tag)
+            alive = any(
+                (hit := self._cat_result_cache.get((tag, t))) and _as_list(hit[1].get("list"))
+                for t, _ in raw_classes)
         if not corrected or not alive:
             return None
         classes, filters = [], {}
@@ -783,7 +857,12 @@ class Spider(BaseSpider):
             filters[wrapped] = self._static_filters(call_tid)
         return {"class": classes, "filters": filters} if classes else None
 
-    def homeVideoContent(self):
+    def _hot_cards(self):
+        # 热门推荐聚合列表：六源推荐去重（直播条目剔除），缓存复用，
+        # 供首页推荐位与「热门推荐」分类共用。
+        hit = self._hot_cache
+        if hit and time.time() - hit[0] < self.HOT_CACHE_TTL and hit[1]:
+            return hit[1]
         jobs = [(t, lambda t=t: self._call(t, "homeVideoContent"))
                 for t in _SOURCE_ORDER]
         got = self._fanout_early(jobs, self.HOME_WAIT, 3, 1.2)
@@ -792,16 +871,34 @@ class Spider(BaseSpider):
             data = got.get(tag)
             if isinstance(data, dict):
                 for item in _as_list(data.get("list")):
-                    if isinstance(item, dict):
+                    if isinstance(item, dict) and not self._is_live_item(item):
                         self._seed_match(tag, item)
                         x = dict(item)
                         x["vod_id"] = self._wrap_vid(tag, x.get("vod_id"))
                         out.append(x)
+        cards = self._dedupe_cards(out)
+        if cards:
+            self._hot_cache = (time.time(), cards)
+        return cards
+
+    def homeVideoContent(self):
         # 封顶：推荐位用不了上百条，多了只会拖慢壳侧逐卡富化。
-        return {"list": self._dedupe_cards(out)[:self.HOME_VIDEO_CAP]}
+        return {"list": self._hot_cards()[:self.HOME_VIDEO_CAP]}
 
     def categoryContent(self, tid, pg, filter=False, extend=None):
         tag, raw_tid = self._unwrap_cat(tid)
+        if raw_tid == self.HOT_TID:
+            # 热门推荐：聚合推荐列表分页直出。
+            try:
+                page = max(1, int(pg or 1))
+            except Exception:
+                page = 1
+            cards = self._hot_cards()
+            total = len(cards)
+            pagecount = max(1, (total + 20) // 21)
+            start = (page - 1) * 21
+            return {"list": cards[start:start + 21], "page": page,
+                    "pagecount": pagecount, "limit": 21, "total": total}
         ext = extend if isinstance(extend, (dict, str)) else {}
         try:
             page1 = int(pg or 1) == 1
@@ -1093,7 +1190,8 @@ class Spider(BaseSpider):
         name, tag = line["name"], line["tag"]
         tier = line["tier"]
         cloud = 1 if any(k in name for k in self.CLOUD_KEYS) else 0
-        return (tier, cloud if tier == 0 else 0, self._source_rank(tag), name.lower())
+        return (tier, cloud if tier == 0 else 0,
+                self.PLAY_RANK.get(tag, 9), name.lower())
 
     def _trim_and_align(self, lines):
         # 首先移除明确剔除档与空线路；保留未知线路，避免名称规则误杀。
@@ -1229,67 +1327,121 @@ class Spider(BaseSpider):
                 return None
             return self._call(t, "playerContent", p.get("f", ""), p.get("i", ""), None)
 
-        result_box = {}
-        done = threading.Event()
-        def primary():
-            result_box["primary"] = play_one(tag, id)
-            done.set()
-        th = threading.Thread(target=primary, daemon=True)
-        th.start()
-        if done.wait(self.PLAY_HEDGE_AT):
-            got = result_box.get("primary")
-            if _valid_play_result(got):
-                return self._clean_play(got)
-
-        # 主线没有及时给出有效地址：同一集跨源并发换线，最多 3 条。
+        # 主线与备选线同集并发解析（备选最多 3 条），谁先探活通过谁播；
+        # 主线是用户所选线路，备选先通过时给主线 1 秒优先窗口。
         with self._cache_lock:
             alts = list((self._detail_alt.get(payload.get("d")) or {}).get(
                 int(payload.get("n") or 0), []))
         alts = [x for x in alts if x.get("code") != id]
-        alts.sort(key=lambda x: (x.get("tier", 2), self._source_rank(x.get("tag"))))
-        alts = alts[:3]
-        alt_results = []
-        alt_lock = threading.Lock()
-        alt_events = []
-        for alt in alts:
-            ev = threading.Event()
-            alt_events.append(ev)
-            def run_alt(alt=alt, ev=ev):
-                r = play_one(alt["tag"], alt["code"])
-                with alt_lock:
-                    alt_results.append((alt, r, time.time()))
-                ev.set()
-            threading.Thread(target=run_alt, daemon=True).start()
+        alts.sort(key=lambda x: (x.get("tier", 2), self.PLAY_RANK.get(x.get("tag"), 9)))
+        runners = [(0, tag, id)] + [(i + 1, x["tag"], x["code"])
+                                    for i, x in enumerate(alts[:3])]
+        results = {}
+        events = {}
+        def run(prio, t, code):
+            results[prio] = play_one(t, code)
+            events[prio].set()
+        t0 = time.time()
+        for prio, t, code in runners:
+            events[prio] = threading.Event()
+            threading.Thread(target=run, args=(prio, t, code), daemon=True).start()
 
-        deadline = time.time() + max(0.1, self.PLAY_TOTAL_WAIT - self.PLAY_HEDGE_AT)
+        deadline = t0 + self.PLAY_TOTAL_WAIT
+        probe_deadline = t0 + self.PLAY_PROBE_BUDGET
+        fallbacks = {"unknown": [], "parse1": [], "bad": []}
+        tried = set()
         while time.time() < deadline:
-            if _valid_play_result(result_box.get("primary")):
-                return self._clean_play(result_box["primary"])
-            valid = [x for x in alt_results if _valid_play_result(x[1])]
-            if valid:
-                valid.sort(key=lambda x: (x[0].get("tier", 2),
-                                          self._source_rank(x[0].get("tag")),
-                                          x[2]))
-                # 给更高优先级候选一个很短的先到窗口。
-                time.sleep(0.25)
-                valid = [x for x in alt_results if _valid_play_result(x[1])]
-                if valid:
-                    valid.sort(key=lambda x: (x[0].get("tier", 2),
-                                              self._source_rank(x[0].get("tag")),
-                                              x[2]))
-                    return self._clean_play(valid[0][1])
-            if all(ev.is_set() for ev in alt_events) and done.is_set():
+            ready = [p for p in sorted(results)
+                     if p not in tried and _valid_play_result(results[p])]
+            for prio in ready:
+                if prio > 0 and not events[0].is_set() and time.time() - t0 < 1.0:
+                    break  # 等主线优先窗口
+                tried.add(prio)
+                status, clean = self._verify_play(results[prio], probe_deadline)
+                if status == "verified":
+                    return clean
+                fallbacks[status].append(clean)
+            if all(ev.is_set() for ev in events.values()) and len(tried) >= len(
+                    [p for p in results if _valid_play_result(results[p])]):
                 break
             time.sleep(0.05)
-        if _valid_play_result(result_box.get("primary")):
-            return self._clean_play(result_box["primary"])
-        valid = [x for x in alt_results if _valid_play_result(x[1])]
-        if valid:
-            valid.sort(key=lambda x: (x[0].get("tier", 2),
-                                      self._source_rank(x[0].get("tag")),
-                                      x[2]))
-            return self._clean_play(valid[0][1])
+        for prio in sorted(results):
+            if prio not in tried and _valid_play_result(results[prio]):
+                status, clean = self._verify_play(results[prio], probe_deadline)
+                if status == "verified":
+                    return clean
+                fallbacks[status].append(clean)
+        # 兜底顺序：探活不明的直链 > 需壳侧嗅探的页面 > 已证伪的直链。
+        for bucket in ("unknown", "parse1", "bad"):
+            if fallbacks[bucket]:
+                return fallbacks[bucket][0]
         return {"parse": 1, "url": "", "header": {}}
+
+    def _verify_play(self, result, deadline):
+        # 探活播放地址：返回 (状态, 清洗后结果)。死链/网页伪装在此拦下
+        # 并换线；伪装 m3u8 改走本地代理还原播放列表；伪装 MP4 补扩展名
+        # 标记供壳侧判定；parse=1 的页面地址只作兜底，不抢直链。
+        clean = self._clean_play(result)
+        url = str(clean.get("url") or "")
+        if clean.get("parse") or not url.startswith(("http://", "https://")):
+            return ("parse1", clean) if _valid_play_result(result) else ("bad", clean)
+        if time.time() > deadline:
+            return "unknown", clean
+        kind, ctype = self._probe_url(url, clean.get("header") or {})
+        if kind == "m3u8":
+            # 类型伪装（image/png 等）或无 .m3u8 后缀时走本地代理还原，
+            # 壳侧按标准 mpegurl 判定，不再丢播放列表。
+            if "mpegurl" not in ctype and "m3u8" not in ctype:
+                clean["url"] = self._proxy_m3u8_url(url, clean.get("header") or {})
+                clean["header"] = {}
+            return "verified", clean
+        if kind == "mp4":
+            low = url.lower()
+            if not any(x in low for x in (".mp4", ".mkv", ".flv", ".ts", ".mpd")) and "#" not in url:
+                clean["url"] = url + "#.mp4"
+            return "verified", clean
+        if kind == "media":
+            return "verified", clean
+        return kind, clean
+
+    def _probe_url(self, url, headers):
+        try:
+            from urllib.request import Request as _Req, urlopen as _open
+            hdrs = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36"}
+            for k, v in (headers or {}).items():
+                if str(k).lower() in ("user-agent", "referer", "cookie"):
+                    hdrs[str(k)] = str(v)
+            req = _Req(url, headers=hdrs)
+            with _open(req, timeout=self.PLAY_PROBE_TIMEOUT) as resp:
+                status = getattr(resp, "status", 200) or 200
+                if status >= 400:
+                    return "bad", ""
+                ctype = str(resp.headers.get("Content-Type") or "").lower()
+                head = resp.read(8192) or b""
+            if b"#EXTM3U" in head[:256]:
+                return "m3u8", ctype
+            if len(head) >= 8 and head[4:8] == b"ftyp":
+                return "mp4", ctype
+            if "mpegurl" in ctype:
+                return "m3u8", ctype
+            if ctype.startswith(("video/", "audio/")) or "octet-stream" in ctype:
+                return "media", ctype
+            if head[:1] in (b"<", b"{") or "text/html" in ctype or "application/json" in ctype:
+                return "bad", ctype
+            return ("media", ctype) if head else ("bad", ctype)
+        except Exception:
+            return "unknown", ""
+
+    def _proxy_m3u8_url(self, url, headers):
+        try:
+            base = self.getProxyUrl()
+        except Exception:
+            base = "http://127.0.0.1:9978/proxy?do=py"
+        keep = {str(k): str(v) for k, v in (headers or {}).items()
+                if str(k).lower() in ("user-agent", "referer", "cookie")}
+        sep = "&" if "?" in str(base) else "?"
+        return "%s%sk6m3u8=%s&k6h=%s" % (
+            base, sep, _b64s(url), _b64s(json.dumps(keep, ensure_ascii=False)))
 
     def _clean_play(self, got):
         if isinstance(got, str):
@@ -1303,13 +1455,23 @@ class Spider(BaseSpider):
 
     def isVideoFormat(self, url):
         u = str(url or "").lower()
+        if "k6m3u8=" in u or "byteimg" in u or "m3u8" in u:
+            return True
         return any(x in u for x in (".m3u8", ".mp4", ".flv", ".mkv", ".mpd", ".ts"))
 
     def manualVideoCheck(self):
         return False
 
     def localProxy(self, param):
-        # 少数源提供本地代理能力，按当前请求参数逐个尝试；通常不需要走此路径。
+        # 伪装 m3u8 还原：拉取播放列表、把分片/密钥地址补全为绝对地址、
+        # 子播放列表递归走代理，以标准 mpegurl 类型交回播放器。
+        try:
+            p = json.loads(param) if isinstance(param, str) else (param or {})
+        except Exception:
+            p = {}
+        if isinstance(p, dict) and p.get("k6m3u8"):
+            return self._serve_m3u8(p)
+        # 其余请求按旧口径逐个源尝试。
         for tag in _SOURCE_ORDER:
             ob = self._source(tag)
             fn = getattr(ob, "localProxy", None) if ob else None
@@ -1321,6 +1483,49 @@ class Spider(BaseSpider):
                 except Exception:
                     pass
         return None
+
+    def _serve_m3u8(self, p):
+        try:
+            from urllib.request import Request as _Req, urlopen as _open
+            from urllib.parse import urljoin
+            url = _b64u(p.get("k6m3u8"))
+            try:
+                headers = json.loads(_b64u(p.get("k6h"))) if p.get("k6h") else {}
+            except Exception:
+                headers = {}
+            hdrs = {"User-Agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36"}
+            for k, v in (headers or {}).items():
+                hdrs[str(k)] = str(v)
+            with _open(_Req(url, headers=hdrs), timeout=8) as resp:
+                final_url = resp.geturl()
+                body = resp.read().decode("utf-8", "replace")
+            if "#EXTM3U" not in body[:256]:
+                return [502, "text/plain", ""]
+            out = []
+            expect_variant = False
+            for line in body.splitlines():
+                s = line.strip()
+                if not s:
+                    out.append(line)
+                    continue
+                if s.startswith("#"):
+                    if s.startswith(("#EXT-X-STREAM-INF", "#EXT-X-I-FRAME-STREAM-INF")):
+                        expect_variant = True
+                    if 'URI="' in s:
+                        pre, rest = s.split('URI="', 1)
+                        uri, post = rest.split('"', 1)
+                        s = pre + 'URI="' + urljoin(final_url, uri) + '"' + post
+                    out.append(s)
+                    continue
+                absolute = urljoin(final_url, s)
+                if expect_variant:
+                    out.append(self._proxy_m3u8_url(absolute, headers))
+                    expect_variant = False
+                else:
+                    out.append(absolute)
+            return [200, "application/vnd.apple.mpegurl", "\n".join(out)]
+        except Exception:
+            return [502, "text/plain", ""]
 
     def destroy(self):
         for ob in list(self._instances.values()):
