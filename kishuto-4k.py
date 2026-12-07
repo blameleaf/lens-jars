@@ -100,7 +100,12 @@ class Spider(BaseSpider):
     MAX_1080_WHEN_NO_4K = 5
     FILL_MISSING = True
     FILL_MAX_MISSING_RATIO = 0.70
-    DETAIL_WAIT = 7.0
+    # v2 (2026-12-07): 详情提速——跨源 fanout 早退、匹配缓存、后台预热。
+    DETAIL_WAIT = 6.0
+    DETAIL_MIN_EXTRA = 3      # 已有 3 个外源贡献线路即可早退
+    DETAIL_MIN_WAIT = 4.2     # 早退前至少等这么久，给慢源（片帝）留齐活时间
+    DETAIL_CACHE_TTL = 300
+    MATCH_CACHE_TTL = 1800
     SEARCH_WAIT = 2.8
     HOME_WAIT = 3.0
     PLAY_HEDGE_AT = 2.5
@@ -124,6 +129,8 @@ class Spider(BaseSpider):
         self._detail_alt = {}
         self._detail_cache = {}
         self._search_cache = {}
+        self._match_cache = {}
+        self._warmed = False
         self._cache_lock = threading.RLock()
 
     def getName(self):
@@ -142,8 +149,30 @@ class Spider(BaseSpider):
         except Exception:
             cfg = {}
         self.cfg = cfg if isinstance(cfg, dict) else {}
-        # 不在 init 阶段串行握手所有源；首次调用时按需初始化，避免壳启动卡死。
+        # 不在 init 阶段串行握手所有源；后台线程并行预热（初始化+探活搜索），
+        # 让首次详情不必再付各源握手与建连的时间。
+        if not self._warmed:
+            self._warmed = True
+            try:
+                threading.Thread(target=self._warmup, daemon=True).start()
+            except Exception:
+                pass
         return None
+
+    def _warmup(self):
+        def probe(tag):
+            try:
+                if self._source(tag) is not None:
+                    self._call(tag, "searchContent", "电影", True, "1")
+            except Exception:
+                pass
+        threads = []
+        for tag in _SOURCE_ORDER:
+            th = threading.Thread(target=probe, args=(tag,), daemon=True)
+            th.start()
+            threads.append(th)
+        for th in threads:
+            th.join(20)
 
     def _source_ext(self, tag):
         cfg = self.cfg.get("source_config") or self.cfg.get("sources") or {}
@@ -219,6 +248,41 @@ class Spider(BaseSpider):
         for th in threads:
             th.join(max(0, deadline - time.time()))
         return results
+
+    def _fanout_early(self, jobs, wait, min_extra, min_wait):
+        # 与 _fanout 相同并发，但满足任一条件即提前返回：
+        # 全部完成 / 已有 min_extra 个任务给出非空结果且已等满 min_wait / 到达 wait 上限。
+        # 慢源或死源因此不再拖满整个等待窗口。
+        results = {}
+        done = set()
+        lock = threading.Lock()
+        def run(key, fn):
+            try:
+                value = fn()
+            except Exception:
+                value = None
+            with lock:
+                results[key] = value
+                done.add(key)
+        for key, fn in jobs:
+            threading.Thread(target=run, args=(key, fn), daemon=True).start()
+        start = time.time()
+        deadline = start + max(0.05, float(wait))
+        total = len(jobs)
+        while True:
+            with lock:
+                n_done = len(done)
+                n_hit = sum(1 for v in results.values() if v)
+            now = time.time()
+            if n_done >= total:
+                break
+            if n_hit >= min_extra and now - start >= min_wait:
+                break
+            if now >= deadline:
+                break
+            time.sleep(0.05)
+        with lock:
+            return dict(results)
 
     def _wrap_vid(self, tag, raw_id):
         return "k6v:" + _b64e({"t": tag, "i": str(raw_id)})
@@ -303,6 +367,7 @@ class Spider(BaseSpider):
             if isinstance(data, dict):
                 for item in _as_list(data.get("list")):
                     if isinstance(item, dict):
+                        self._seed_match(tag, item)
                         x = dict(item)
                         x["vod_id"] = self._wrap_vid(tag, x.get("vod_id"))
                         out.append(x)
@@ -323,6 +388,7 @@ class Spider(BaseSpider):
         items = []
         for item in _as_list(data.get("list")):
             if isinstance(item, dict):
+                self._seed_match(tag, item)
                 x = dict(item)
                 x["vod_id"] = self._wrap_vid(tag, x.get("vod_id"))
                 items.append(x)
@@ -354,6 +420,7 @@ class Spider(BaseSpider):
                 x = dict(item)
                 x["vod_id"] = self._wrap_vid(tag, x.get("vod_id"))
                 x["_k6_tag"] = tag
+                self._seed_match(tag, item)
                 cards.append(x)
         cards = self._dedupe_cards(cards)
         for x in cards:
@@ -385,6 +452,22 @@ class Spider(BaseSpider):
                 if score(item) > score(old):
                     out[pos[key]] = item
         return out
+
+    def _seed_match(self, tag, item):
+        # 用列表里已出现的卡片给匹配缓存播种：详情跨源匹配可跳过搜索直取详情。
+        try:
+            if not isinstance(item, dict) or not item.get("vod_id"):
+                return
+            key = (_norm_title(item.get("vod_name")), _year(item.get("vod_year")))
+            if not key[0]:
+                return
+            with self._cache_lock:
+                slot = self._match_cache.setdefault(key, {})
+                slot[tag] = (str(item.get("vod_id")), time.time())
+                if len(self._match_cache) > 200:
+                    self._match_cache.pop(next(iter(self._match_cache)))
+        except Exception:
+            pass
 
     def _find_match(self, target, candidates):
         tn = _norm_title(target.get("vod_name"))
@@ -445,25 +528,44 @@ class Spider(BaseSpider):
         outer_id = self._wrap_vid(tag, raw_id)
         with self._cache_lock:
             cached = self._detail_cache.get(outer_id)
-            if cached and time.time() - cached[0] < 90:
+            if cached and time.time() - cached[0] < self.DETAIL_CACHE_TTL:
                 return {"list": [dict(cached[1])]}
 
         primary = self._get_detail(tag, raw_id)
         if not primary:
             return {"list": []}
+        self._seed_match(tag, dict(primary, vod_id=raw_id))
         title = str(primary.get("vod_name") or "")
+        mkey = (_norm_title(title), _year(primary.get("vod_year")))
         jobs = []
         for other in _SOURCE_ORDER:
             if other == tag:
                 continue
             def lookup(other=other):
+                # 跨源匹配缓存：片名→各源条目 id 稳定，命中时跳过搜索直取详情。
+                with self._cache_lock:
+                    ent = self._match_cache.get(mkey, {}).get(other)
+                    if not ent and mkey[1]:
+                        ent = self._match_cache.get((mkey[0], ""), {}).get(other)
+                if ent and time.time() - ent[1] < self.MATCH_CACHE_TTL:
+                    if not ent[0]:
+                        return None
+                    got = self._get_detail(other, ent[0])
+                    if got:
+                        return got
                 sr = self._call(other, "searchContent", title, True, "1")
                 match = self._find_match(primary, (sr or {}).get("list", []) if isinstance(sr, dict) else [])
+                with self._cache_lock:
+                    slot = self._match_cache.setdefault(mkey, {})
+                    slot[other] = (str(match.get("vod_id") or "") if match else "", time.time())
+                    if len(self._match_cache) > 200:
+                        self._match_cache.pop(next(iter(self._match_cache)))
                 if not match:
                     return None
                 return self._get_detail(other, match.get("vod_id"))
             jobs.append((other, lookup))
-        extra = self._fanout(jobs, self.DETAIL_WAIT)
+        extra = self._fanout_early(jobs, self.DETAIL_WAIT,
+                                   self.DETAIL_MIN_EXTRA, self.DETAIL_MIN_WAIT)
         details = [(tag, primary)]
         for other in _SOURCE_ORDER:
             d = extra.get(other)
