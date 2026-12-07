@@ -104,6 +104,11 @@ class Spider(BaseSpider):
     # v3 (2026-12-07): 首页分类自愈——橘汁分类 id 与内容错位（电影显剧集、
     # 动漫显直播等）时，按各分类实际返回内容（type_id/type_name/remarks
     # 多数派）重建 id 映射，直播条目不进点播分类。
+    # v6 (2026-12-07): 主接口换河豚——首页分类与分类内容改走河豚（分类与
+    # 内容对齐、电影/短剧/漫剧/纪录片均有真内容）；河豚首页为空时回退橘汁。
+    # 搜索/详情/推荐仍六源聚合，橘汁继续作为聚合贡献源。
+    MAIN_TAG = "ht"
+    FALLBACK_TAG = "jn"
     DETAIL_WAIT = 6.0
     DETAIL_MIN_EXTRA = 3      # 已有 3 个外源贡献线路即可早退
     DETAIL_MIN_WAIT = 4.2     # 早退前至少等这么久，给慢源（片帝）留齐活时间
@@ -137,7 +142,8 @@ class Spider(BaseSpider):
         self._cat_cache_at = 0.0
         self._cat_retried = {}
         self._cat_result_cache = {}
-        self._jn_warm_event = threading.Event()
+        self._home_cache = {}
+        self._main_warm_event = threading.Event()
         self._warmed = False
         self._cache_lock = threading.RLock()
 
@@ -169,8 +175,8 @@ class Spider(BaseSpider):
         return None
 
     def _wait_warm(self, timeout=3.0):
-        # 只等橘汁分类路径预热完成，不等其余源的搜索探活。
-        ev = getattr(self, "_jn_warm_event", None)
+        # 只等主接口分类路径预热完成，不等其余源的搜索探活。
+        ev = getattr(self, "_main_warm_event", None)
         if ev is not None and not ev.is_set():
             try:
                 ev.wait(timeout)
@@ -181,24 +187,26 @@ class Spider(BaseSpider):
         def probe(tag):
             try:
                 if self._source(tag) is not None:
-                    if tag == "jn":
-                        # 预热分类路径：橘汁首调分类常返回空壳，
-                        # 提前探一次让首屏分类请求直接有数据。
+                    if tag == self.MAIN_TAG:
+                        # 预热主接口分类路径：提前探一次分类与各分类内容，
+                        # 让首屏分类请求直接有数据、探活结果可复用。
                         home = self._call(tag, "homeContent", False)
+                        if isinstance(home, dict) and _as_list(home.get("class")):
+                            self._home_cache[tag] = (time.time(), home)
                         if isinstance(home, dict):
                             jobs = [(str(c.get("type_id")),
                                      (lambda t=str(c.get("type_id")): self._call(tag, "categoryContent", t, 1, False, {})))
-                                    for c in _as_list(home.get("class"))[:6]
+                                    for c in _as_list(home.get("class"))[:8]
                                     if isinstance(c, dict) and c.get("type_id")]
                             got = self._fanout(jobs, 3.0)
                             for t, data in got.items():
                                 if isinstance(data, dict) and _as_list(data.get("list")):
                                     self._cat_result_cache[(tag, t)] = (time.time(), data)
-                        self._jn_warm_event.set()
+                        self._main_warm_event.set()
                     self._call(tag, "searchContent", "电影", True, "1")
             except Exception:
-                if tag == "jn":
-                    self._jn_warm_event.set()
+                if tag == self.MAIN_TAG:
+                    self._main_warm_event.set()
                 pass
         threads = []
         for tag in _SOURCE_ORDER:
@@ -330,8 +338,8 @@ class Spider(BaseSpider):
         except Exception:
             pass
         # 兼容未加前缀的旧壳直传：按配置的首页源处理。
-        tag = str(self.cfg.get("home_source") or "sz")
-        return (tag if tag in _SOURCE_TAGS else "sz"), str(value or "")
+        tag = str(self.cfg.get("home_source") or self.MAIN_TAG)
+        return (tag if tag in _SOURCE_TAGS else self.MAIN_TAG), str(value or "")
 
     def _wrap_cat(self, tag, raw_id):
         return "k6c:" + _b64e({"t": tag, "i": str(raw_id)})
@@ -344,8 +352,8 @@ class Spider(BaseSpider):
                     return d["t"], str(d.get("i") or "")
         except Exception:
             pass
-        tag = str(self.cfg.get("home_source") or "sz")
-        return (tag if tag in _SOURCE_TAGS else "sz"), str(value or "")
+        tag = str(self.cfg.get("home_source") or self.MAIN_TAG)
+        return (tag if tag in _SOURCE_TAGS else self.MAIN_TAG), str(value or "")
 
     def _wrap_play(self, tag, flag, raw_id, detail_id, ep_index, tier):
         return "k6p:" + _b64e({
@@ -386,6 +394,8 @@ class Spider(BaseSpider):
             return "综艺"
         if "电视剧" in n or "剧集" in n or "连续剧" in n or n.endswith("剧"):
             return "剧集"
+        if "纪录" in n:
+            return "纪录"
         if "电影" in n or "影片" in n or n.endswith("片"):
             return "电影"
         return n
@@ -429,11 +439,12 @@ class Spider(BaseSpider):
                 actual = top
         return maj_id, actual
 
-    def _corrected_classes(self, raw_classes):
+    def _corrected_classes(self, raw_classes, tag=None):
         # raw_classes: [(raw_tid, display_name)] -> [(call_tid, display_name, orig_tid)]
-        # 橘汁分类 id 与内容错位时，按各分类实际返回内容重建映射；
+        # 主接口分类 id 与内容错位时，按各分类实际返回内容重建映射；
         # 探活失败或证据不足时原样返回，绝不比现状更差。
-        key = tuple(t for t, _ in raw_classes)
+        tag = tag or self.MAIN_TAG
+        key = (tag, tuple(t for t, _ in raw_classes))
         now = time.time()
         if self._cat_cache and self._cat_cache[0] == key and now - self._cat_cache_at < 1800:
             return list(self._cat_cache[1])
@@ -441,14 +452,14 @@ class Spider(BaseSpider):
                    if self._canon_cat(n) in self._VOD_CATS]
         actual, maj_id = {}, {}
         if targets:
-            # 等橘汁分类预热完成再探活：会话未建立时分类首调全是空壳，
+            # 等主接口分类预热完成再探活：会话未建立时分类首调全是空壳，
             # 探活误判会让映射退回原样（错位上屏）。预热探活结果直接复用。
             self._wait_warm(3.0)
-            warm_done = self._jn_warm_event.is_set()
+            warm_done = self._main_warm_event.is_set()
             got = {}
             pending = []
             for t, _ in targets:
-                hit = self._cat_result_cache.get(("jn", t))
+                hit = self._cat_result_cache.get((tag, t))
                 if hit and time.time() - hit[0] < 180 and _as_list(hit[1].get("list")):
                     got[t] = hit[1]
                 else:
@@ -459,7 +470,7 @@ class Spider(BaseSpider):
             for round_no in range(rounds):
                 if not pending:
                     break
-                jobs = [(t, (lambda t=t: self._call("jn", "categoryContent", t, 1, False, {})))
+                jobs = [(t, (lambda t=t: self._call(tag, "categoryContent", t, 1, False, {})))
                         for t in pending]
                 got_round = self._fanout(jobs, 2.5)
                 still_empty = []
@@ -467,7 +478,7 @@ class Spider(BaseSpider):
                     data = got_round.get(t)
                     if isinstance(data, dict) and _as_list(data.get("list")):
                         got[t] = data
-                        self._cat_result_cache[("jn", t)] = (time.time(), data)
+                        self._cat_result_cache[(tag, t)] = (time.time(), data)
                     else:
                         still_empty.append(t)
                 pending = still_empty
@@ -479,7 +490,7 @@ class Spider(BaseSpider):
             for t, _ in targets:
                 data = got.get(t)
                 items = _as_list(data.get("list")) if isinstance(data, dict) else []
-                maj_id[t], actual[t] = self._probe_tid(t, items)
+                maj_id[t], actual[t] = self._probe_tid(t, items, tag)
         mapping, used = {}, set()
         # 1) id 对齐：分类 tid 应等于其内容多数派 type_id。
         for t, _ in targets:
@@ -549,9 +560,10 @@ class Spider(BaseSpider):
         remarks = str(item.get("vod_remarks") or item.get("remarks") or "").strip()
         return ("123pan" in pic) and (not remarks)
 
-    def _probe_tid(self, tid, items):
-        # 列表信号不足时（橘汁列表无 type_name/type_id），用直播多数派与
+    def _probe_tid(self, tid, items, tag=None):
+        # 列表信号不足时（部分源列表无 type_name/type_id），用直播多数派与
         # 详情集数结构补判定：多集=剧集类、单集=电影。
+        tag = tag or self.MAIN_TAG
         maj_id, actual = self._probe_actual(items)
         if actual:
             return maj_id, actual
@@ -568,7 +580,7 @@ class Spider(BaseSpider):
             vid = str(it.get("vod_id") or "")
             if not vid:
                 continue
-            det = self._call("jn", "detailContent", [vid]) or {}
+            det = self._call(tag, "detailContent", [vid]) or {}
             lst = det.get("list") or []
             if not lst or not isinstance(lst[0], dict):
                 continue
@@ -596,46 +608,64 @@ class Spider(BaseSpider):
         return maj_id, ""
 
     def homeContent(self, filter=False):
-        # 橘汁作为主线路：首页分类只展示橘汁实际提供的分类，
+        # 河豚作为主接口：首页分类只展示河豚实际提供的分类，
         # 不在分类名前追加“橘汁/小山/米诺”等线路来源名称。
-        data = self._call("jn", "homeContent", bool(filter))
+        # 河豚首页为空时回退橘汁，保证首页不空白。
+        got = self._home_from(self.MAIN_TAG, filter)
+        if got is None:
+            got = self._home_from(self.FALLBACK_TAG, filter)
+        return got if got is not None else {"class": [], "filters": {}}
+
+    def _home_from(self, tag, filter=False):
+        data = None
+        if not filter:
+            hit = self._home_cache.get(tag)
+            if hit and time.time() - hit[0] < 180:
+                data = hit[1]
+        if data is None:
+            data = self._call(tag, "homeContent", bool(filter))
+            if not filter and isinstance(data, dict) and _as_list(data.get("class")):
+                self._home_cache[tag] = (time.time(), data)
         if not (isinstance(data, dict) and _as_list(data.get("class"))):
             # 首调空壳时重试一次（与 categoryContent 首调重试同口径）。
             try:
                 time.sleep(0.3)
             except Exception:
                 pass
-            retry = self._call("jn", "homeContent", bool(filter))
+            retry = self._call(tag, "homeContent", bool(filter))
             if isinstance(retry, dict) and _as_list(retry.get("class")):
                 data = retry
+        if not (isinstance(data, dict) and _as_list(data.get("class"))):
+            return None
         classes, filters = [], {}
         seen = set()
         raw_classes = []
-        if isinstance(data, dict):
-            for c in _as_list(data.get("class")):
-                if not isinstance(c, dict):
-                    continue
-                tid = str(c.get("type_id") or "")
-                name = str(c.get("type_name") or "").strip()
-                if not tid or not name:
-                    continue
-                # 防止上游本身带有来源前缀，首页只保留分类名称。
-                name = re.sub(r"^(米诺|片帝|河豚|橘汁|小山|咕噜)[·・：: _-]+", "", name).strip()
-                key = re.sub(r"\\s+", "", name).lower()
-                if not key or key in seen:
-                    continue
-                seen.add(key)
-                raw_classes.append((tid, name))
-        raw_filters = data.get("filters") if isinstance(data, dict) else None
-        for call_tid, name, orig_tid in self._corrected_classes(raw_classes):
-            wrapped = self._wrap_cat("jn", call_tid)
+        for c in _as_list(data.get("class")):
+            if not isinstance(c, dict):
+                continue
+            tid = str(c.get("type_id") or "")
+            name = str(c.get("type_name") or "").strip()
+            if not tid or not name:
+                continue
+            # 防止上游本身带有来源前缀，首页只保留分类名称。
+            name = re.sub(r"^(米诺|片帝|河豚|橘汁|小山|咕噜)[·・：: _-]+", "", name).strip()
+            key = re.sub(r"\\s+", "", name).lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            raw_classes.append((tid, name))
+        if not raw_classes:
+            return None
+        raw_filters = data.get("filters")
+        for call_tid, name, orig_tid in self._corrected_classes(raw_classes, tag):
+            wrapped = self._wrap_cat(tag, call_tid)
             classes.append({"type_id": wrapped, "type_name": name})
             if isinstance(raw_filters, dict):
                 if call_tid in raw_filters:
                     filters[wrapped] = raw_filters[call_tid]
                 elif orig_tid in raw_filters:
                     filters[wrapped] = raw_filters[orig_tid]
-        return {"class": classes, "filters": filters}
+        return {"class": classes, "filters": filters} if classes else None
 
     def homeVideoContent(self):
         jobs = [(t, lambda t=t: self._call(t, "homeVideoContent"))
