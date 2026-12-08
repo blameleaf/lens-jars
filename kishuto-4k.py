@@ -125,6 +125,8 @@ class Spider(BaseSpider):
     # v9 (2026-12-08): 首页加载兜底——主接口初始化封顶不阻塞、成功分类
     # 落盘缓存（壳侧缓存接口，跨进程有效）、冷启动先出缓存分类后台刷新、
     # 回退链全程限时，杜绝首页一直转圈加载不出来。
+    # v10 (2026-12-08): 分区跨源兜底——某源分类在当前网络下取不到内容时，
+    # 同名分类自动改取其他源（咕噜↔河豚↔橘汁），分区不再整片空白。
     MAIN_TAG = "gg"
     FALLBACK_TAG = "ht"
     HOME_BUDGET = 2.2         # 等主接口真实分类的预算，超时走静态分类快路
@@ -777,6 +779,11 @@ class Spider(BaseSpider):
         if got:
             self._cat_cache = (key, list(out))
             self._cat_cache_at = now
+            name_map = getattr(self, "_cat_name_map", None)
+            if name_map is None:
+                name_map = self._cat_name_map = {}
+            for call_tid, disp_name, _orig in out:
+                name_map[(tag, str(call_tid))] = disp_name
         return out
 
     def _is_live_item(self, item):
@@ -882,21 +889,40 @@ class Spider(BaseSpider):
         data = None
         if not filter:
             # 快路：真实分类在预算内回来就用真实的；主接口超时先出落盘
-            # 缓存分类（后台继续刷新缓存），无缓存时走静态分类+探活对齐。
+            # 缓存分类，无缓存时走静态分类+探活对齐。预算线程晚到时仍把
+            # 真实分类建成并刷新落盘缓存，主接口恢复后下次启动自动切回。
             box = {}
-            th = threading.Thread(target=lambda: box.__setitem__("d", self._home_fetch(tag, False)), daemon=True)
+            def fetch_and_build():
+                d = self._home_fetch(tag, False)
+                box["d"] = d
+                if tag == self.MAIN_TAG and isinstance(d, dict) and _as_list(d.get("class")):
+                    built = self._build_classes(tag, d)
+                    if built is not None:
+                        box["built"] = built
+                        self._save_home_cache(built)
+            th = threading.Thread(target=fetch_and_build, daemon=True)
             th.start()
             budget = self.HOME_BUDGET if tag == self.MAIN_TAG else 1.2
             if deadline is not None:
                 budget = max(0.2, min(budget, deadline - time.time()))
             th.join(budget)
+            if box.get("built") is not None:
+                return box["built"]
             data = box.get("d")
             if not (isinstance(data, dict) and _as_list(data.get("class"))):
                 if tag == self.MAIN_TAG and cached is not None:
                     return cached
                 return self._home_static(tag, deadline)
+            if tag == self.MAIN_TAG:
+                # 数据已回但建成未完（探活中）：等建成线程收尾（受时限约束）。
+                th.join(max(0.2, (deadline - time.time()) if deadline else 3.0))
+                if box.get("built") is not None:
+                    return box["built"]
         else:
             data = self._home_fetch(tag, filter)
+        return self._build_classes(tag, data)
+
+    def _build_classes(self, tag, data):
         if not (isinstance(data, dict) and _as_list(data.get("class"))):
             return None
         classes, filters = [], {}
@@ -998,6 +1024,39 @@ class Spider(BaseSpider):
         # 封顶：推荐位用不了上百条，多了只会拖慢壳侧逐卡富化。
         return {"list": self._hot_cards()[:self.HOME_VIDEO_CAP]}
 
+    def _cat_name_for(self, tag, tid):
+        # (源, 分类 id) -> 展示名：先查自愈映射缓存，再查静态分类表。
+        hit = getattr(self, "_cat_name_map", {}).get((tag, str(tid)))
+        if hit:
+            return hit
+        static_map = {self.MAIN_TAG: self.STATIC_CLASSES,
+                      "ht": self.HT_STATIC_CLASSES,
+                      "jn": self.JN_STATIC_CLASSES}
+        for t, n in static_map.get(tag, ()):
+            if str(t) == str(tid):
+                return self.DISPLAY_NAMES.get(n, n)
+        return ""
+
+    def _cat_fallback(self, tag, raw_tid):
+        name = self._cat_name_for(tag, raw_tid)
+        if not name:
+            return None
+        want = self._canon_cat(name)
+        if want not in self._VOD_CATS:
+            return None
+        static_map = {"gg": self.STATIC_CLASSES, "ht": self.HT_STATIC_CLASSES,
+                      "jn": self.JN_STATIC_CLASSES}
+        for other in ("gg", "ht", "jn"):
+            if other == tag:
+                continue
+            for t, n in static_map.get(other, ()):
+                if self._canon_cat(self.DISPLAY_NAMES.get(n, n)) != want:
+                    continue
+                data = self._cat_fetch(other, t, 1, False, {})
+                if isinstance(data, dict) and _as_list(data.get("list")):
+                    return (other, data)
+        return None
+
     def categoryContent(self, tid, pg, filter=False, extend=None):
         tag, raw_tid = self._unwrap_cat(tid)
         if raw_tid == self.HOT_TID:
@@ -1043,6 +1102,15 @@ class Spider(BaseSpider):
                     if isinstance(retry, dict) and _as_list(retry.get("list")):
                         data = retry
                         break
+        # 跨源兜底：本源分类仍空时改取其他源同名分类（条目 id 按取数源
+        # 包裹，详情/播放照常聚合），避免单个后端在当前网络下不可达时
+        # 整个分区空白。仅首页第一页兜底，翻页仍走本源。
+        if page1 and not ext:
+            items_now = _as_list(data.get("list")) if isinstance(data, dict) else []
+            if not items_now:
+                fb = self._cat_fallback(tag, raw_tid)
+                if fb is not None:
+                    tag, data = fb
         if not isinstance(data, dict):
             try:
                 page = max(1, int(pg or 1))
