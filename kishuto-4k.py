@@ -130,6 +130,10 @@ class Spider(BaseSpider):
     # 同名分类自动改取其他源（咕噜↔河豚↔橘汁），分区不再整片空白。
     # v11 (2026-12-08): 详情提速——主源详情与跨源取数并发（播种命中的源
     # 不等主源）、早退门槛下调、详情结果落盘缓存（杀进程后二次打开也快）。
+    # v12 (2026-12-08): 秒出——首页分类与分区第一页落盘缓存先出、后台刷新
+    # （stale-while-revalidate）；列表出现即后台预取前几条详情，点开秒出；
+    # 详情早退门槛再降（快源 1.2 秒提升出页），早退后后台跑完跨源取数
+    # 重建完整详情更新缓存（重开即补齐），预取并发上限 2。
     MAIN_TAG = "gg"
     FALLBACK_TAG = "ht"
     HOME_BUDGET = 2.2         # 等主接口真实分类的预算，超时走静态分类快路
@@ -153,13 +157,15 @@ class Spider(BaseSpider):
                          ("29", "直播"), ("30", "纪录片"))
     JN_STATIC_CLASSES = (("21", "电影"), ("22", "剧集"), ("25", "动漫"),
                          ("26", "综艺"), ("27", "短剧"), ("28", "漫剧"))
-    DETAIL_WAIT = 4.0
-    DETAIL_MIN_EXTRA = 2      # 已有 2 个外源贡献线路即可早退
-    DETAIL_MIN_WAIT = 2.4     # 早退前至少等这么久，给慢源留齐活时间
+    DETAIL_WAIT = 2.8
+    DETAIL_MIN_EXTRA = 1      # 已有 1 个外源贡献线路即可早退
+    DETAIL_MIN_WAIT = 1.2     # 早退前至少等这么久，给慢源留齐活时间
+    SECTION_PERSIST_TTL = 1800  # 分区第一页落盘缓存有效期
+    PREFETCH_TOP = 5            # 列表出现时后台预取详情的条数
     DETAIL_CACHE_TTL = 300
     DETAIL_PERSIST_TTL = 600  # 落盘详情缓存有效期（播放地址在播放时重解）
     MATCH_CACHE_TTL = 1800
-    SEARCH_WAIT = 2.8
+    SEARCH_WAIT = 3.5
     HOME_WAIT = 3.0
     PLAY_HEDGE_AT = 2.0
     PLAY_TOTAL_WAIT = 7.5
@@ -856,6 +862,19 @@ class Spider(BaseSpider):
         caps = {self.MAIN_TAG: start + 6.5, self.FALLBACK_TAG: start + 9.5,
                 "jn": start + 11.5}
         cached = None if filter else self._load_home_cache()
+        if cached is not None:
+            # 有落盘分类：立即出首屏，后台刷新真实分类供下次使用。
+            def refresh_home():
+                try:
+                    d = self._home_fetch(self.MAIN_TAG, False)
+                    if isinstance(d, dict) and _as_list(d.get("class")):
+                        built = self._build_classes(self.MAIN_TAG, d)
+                        if built is not None:
+                            self._save_home_cache(built)
+                except Exception:
+                    pass
+            threading.Thread(target=refresh_home, daemon=True).start()
+            return cached
         for tag in (self.MAIN_TAG, self.FALLBACK_TAG, "jn"):
             got = self._home_from(tag, filter, caps[tag], cached)
             if got is not None:
@@ -1026,7 +1045,9 @@ class Spider(BaseSpider):
 
     def homeVideoContent(self):
         # 封顶：推荐位用不了上百条，多了只会拖慢壳侧逐卡富化。
-        return {"list": self._hot_cards()[:self.HOME_VIDEO_CAP]}
+        cards = self._hot_cards()[:self.HOME_VIDEO_CAP]
+        self._prefetch_details(cards)
+        return {"list": cards}
 
     def _cat_name_for(self, tag, tid):
         # (源, 分类 id) -> 展示名：先查自愈映射缓存，再查静态分类表。
@@ -1061,20 +1082,137 @@ class Spider(BaseSpider):
                     return (other, data)
         return None
 
+    def _section_key(self, tid):
+        return "k6_sec_" + hashlib.md5(str(tid).encode("utf-8")).hexdigest()
+
+    def _load_section_cache(self, tid):
+        try:
+            fn = getattr(self, "getCache", None)
+            if not callable(fn):
+                return None
+            val = fn(self._section_key(tid))
+            if isinstance(val, str) and val.strip():
+                val = json.loads(val)
+            if isinstance(val, dict) and _as_list(val.get("list")):
+                if time.time() - float(val.get("_k6_ts") or 0) < self.SECTION_PERSIST_TTL:
+                    val.pop("_k6_ts", None)
+                    return val
+        except Exception:
+            pass
+        return None
+
+    def _save_section_cache(self, tid, out):
+        try:
+            fn = getattr(self, "setCache", None)
+            if callable(fn) and _as_list(out.get("list")):
+                payload = dict(out)
+                payload["_k6_ts"] = time.time()
+                fn(self._section_key(tid), json.dumps(payload, ensure_ascii=False))
+        except Exception:
+            pass
+
+    def _build_section_out(self, tag, data):
+        out = dict(data)
+        items = []
+        for item in _as_list(data.get("list")):
+            if isinstance(item, dict):
+                if self._is_live_item(item):
+                    continue
+                self._seed_match(tag, item)
+                x = dict(item)
+                x["vod_id"] = self._wrap_vid(tag, x.get("vod_id"))
+                items.append(x)
+        out["list"] = items
+        return out
+
+    def _prefetch_details(self, items):
+        # 列表出现即后台预取前几条详情落盘，用户点开时秒出。
+        ids = [str(i.get("vod_id")) for i in _as_list(items)[:self.PREFETCH_TOP]
+               if isinstance(i, dict) and i.get("vod_id")]
+        if not ids:
+            return
+        seen = getattr(self, "_prefetching", None)
+        if seen is None:
+            seen = self._prefetching = set()
+        sem = getattr(self, "_prefetch_sem", None)
+        if sem is None:
+            sem = self._prefetch_sem = threading.Semaphore(2)
+        def run(vid):
+            try:
+                with sem:
+                    if self._load_detail_cache(vid) is None:
+                        self.detailContent([vid])
+            except Exception:
+                pass
+            finally:
+                seen.discard(vid)
+        for vid in ids:
+            if vid in seen:
+                continue
+            seen.add(vid)
+            threading.Thread(target=run, args=(vid,), daemon=True).start()
+
+    def _refresh_section(self, tid, tag, raw_tid):
+        try:
+            data = self._cat_fetch(tag, raw_tid, 1, False, {})
+            if isinstance(data, dict) and _as_list(data.get("list")):
+                self._save_section_cache(tid, self._build_section_out(tag, data))
+        except Exception:
+            pass
+
+    def _refresh_hot(self):
+        try:
+            self._hot_cache = None
+            cards = self._hot_cards()
+            if cards:
+                out = {"list": cards[:21], "page": 1,
+                       "pagecount": max(1, (len(cards) + 20) // 21),
+                       "limit": 21, "total": len(cards)}
+                hot_tid = self._wrap_cat(self.MAIN_TAG, self.HOT_TID)
+                self._save_section_cache(hot_tid, out)
+        except Exception:
+            pass
+
     def categoryContent(self, tid, pg, filter=False, extend=None):
         tag, raw_tid = self._unwrap_cat(tid)
         if raw_tid == self.HOT_TID:
-            # 热门推荐：聚合推荐列表分页直出。
+            # 热门推荐：聚合推荐列表分页直出（落盘缓存先出、后台刷新）。
             try:
                 page = max(1, int(pg or 1))
             except Exception:
                 page = 1
+            persisted = self._load_section_cache(tid)
+            if persisted is not None and page == 1:
+                self._prefetch_details(persisted.get("list"))
+                threading.Thread(target=self._refresh_hot, daemon=True).start()
+                return persisted
             cards = self._hot_cards()
             total = len(cards)
             pagecount = max(1, (total + 20) // 21)
             start = (page - 1) * 21
-            return {"list": cards[start:start + 21], "page": page,
-                    "pagecount": pagecount, "limit": 21, "total": total}
+            out = {"list": cards[start:start + 21], "page": page,
+                   "pagecount": pagecount, "limit": 21, "total": total}
+            if page == 1:
+                self._save_section_cache(tid, out)
+                self._prefetch_details(out["list"])
+            return out
+        # 分区第一页落盘缓存：秒出，后台刷新供下次使用。
+        try:
+            _pg1 = int(pg or 1) == 1
+        except Exception:
+            _pg1 = False
+        if _pg1 and not (isinstance(extend, (dict, str)) and extend):
+            persisted = self._load_section_cache(tid)
+            if persisted is not None:
+                for item in _as_list(persisted.get("list")):
+                    if isinstance(item, dict):
+                        t2, r2 = self._unwrap_vid(item.get("vod_id"))
+                        if r2:
+                            self._seed_match(t2, dict(item, vod_id=r2))
+                self._prefetch_details(persisted.get("list"))
+                threading.Thread(target=self._refresh_section,
+                                 args=(tid, tag, raw_tid), daemon=True).start()
+                return persisted
         ext = extend if isinstance(extend, (dict, str)) else {}
         try:
             page1 = int(pg or 1) == 1
@@ -1122,21 +1260,14 @@ class Spider(BaseSpider):
                 page = 1
             return {"list": [], "page": page, "pagecount": page,
                     "limit": 20, "total": 0}
-        out = dict(data)
-        items = []
-        for item in _as_list(data.get("list")):
-            if isinstance(item, dict):
-                if self._is_live_item(item):
-                    continue
-                self._seed_match(tag, item)
-                x = dict(item)
-                x["vod_id"] = self._wrap_vid(tag, x.get("vod_id"))
-                items.append(x)
-        out["list"] = items
+        out = self._build_section_out(tag, data)
+        if page1 and not ext:
+            self._save_section_cache(tid, out)
+            self._prefetch_details(out["list"])
         return out
 
     def searchContent(self, key, quick=False, pg="1"):
-        self._ensure_all(_SOURCE_ORDER, wait=4.0)
+        self._ensure_all(_SOURCE_ORDER, wait=0.5)
         kw = str(key or "").strip()
         try:
             page = max(1, int(pg or 1))
@@ -1173,6 +1304,7 @@ class Spider(BaseSpider):
             if len(self._search_cache) > 80:
                 for k in list(self._search_cache)[:20]:
                     self._search_cache.pop(k, None)
+        self._prefetch_details(cards)
         return result
 
     def _dedupe_cards(self, cards):
@@ -1465,7 +1597,7 @@ class Spider(BaseSpider):
                 break
             with results_lock:
                 ready = {k: v for k, v in results.items() if isinstance(v, dict)}
-            if ready and time.time() - started >= 3.0:
+            if ready and time.time() - started >= 1.2:
                 for cand in sorted(ready, key=lambda t: self.PLAY_RANK.get(t, 9)):
                     primary = ready[cand]
                     tag = cand
@@ -1500,6 +1632,20 @@ class Spider(BaseSpider):
             time.sleep(0.1)
         with results_lock:
             extra = dict(results)
+        vod = self._build_detail_vod(tag, primary, extra, outer_id)
+        if vod is None:
+            return {"list": []}
+        # 早退先出页，后台等跨源取数跑完重建完整详情更新缓存，
+        # 重开即补齐线路，不让残缺结果钉住整个缓存期。
+        if any(th.is_alive() for th in threads) or not primary_done.is_set():
+            threading.Thread(
+                target=self._complete_detail,
+                args=(outer_id, tag, primary, threads, results, results_lock,
+                      primary_box, primary_done),
+                daemon=True).start()
+        return {"list": [vod]}
+
+    def _build_detail_vod(self, tag, primary, extra, outer_id):
         details = [(tag, primary)]
         for other in _SOURCE_ORDER:
             if other == tag:
@@ -1507,7 +1653,6 @@ class Spider(BaseSpider):
             d = extra.get(other)
             if isinstance(d, dict):
                 details.append((other, d))
-
         lines = []
         for st, detail in details:
             try:
@@ -1516,8 +1661,7 @@ class Spider(BaseSpider):
                 pass
         lines = self._trim_and_align(lines)
         if not lines:
-            return {"list": []}
-
+            return None
         alt_map = {}
         for line in lines:
             for ep_name, code, seq in line["eps"]:
@@ -1538,7 +1682,24 @@ class Spider(BaseSpider):
         with self._cache_lock:
             self._detail_cache[outer_id] = (time.time(), dict(vod))
         self._save_detail_cache(outer_id, vod)
-        return {"list": [vod]}
+        return vod
+
+    def _complete_detail(self, outer_id, tag, primary, threads, results,
+                         results_lock, primary_box, primary_done):
+        try:
+            primary_done.wait(10.0)
+            for th in threads:
+                th.join(10.0)
+            real_primary = primary_box.get("p")
+            if isinstance(real_primary, dict) and real_primary.get("vod_play_url"):
+                # 真主源晚到：以它为准重建（元数据更准、线路最全）。
+                orig_tag, _raw = self._unwrap_vid(outer_id)
+                tag, primary = orig_tag, real_primary
+            with results_lock:
+                extra = dict(results)
+            self._build_detail_vod(tag, primary, extra, outer_id)
+        except Exception:
+            pass
 
     @classmethod
     def _line_tier(cls, name):
