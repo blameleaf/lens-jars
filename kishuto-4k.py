@@ -23,6 +23,7 @@ retain their own optional-dependency fallbacks.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 import threading
@@ -127,6 +128,8 @@ class Spider(BaseSpider):
     # 回退链全程限时，杜绝首页一直转圈加载不出来。
     # v10 (2026-12-08): 分区跨源兜底——某源分类在当前网络下取不到内容时，
     # 同名分类自动改取其他源（咕噜↔河豚↔橘汁），分区不再整片空白。
+    # v11 (2026-12-08): 详情提速——主源详情与跨源取数并发（播种命中的源
+    # 不等主源）、早退门槛下调、详情结果落盘缓存（杀进程后二次打开也快）。
     MAIN_TAG = "gg"
     FALLBACK_TAG = "ht"
     HOME_BUDGET = 2.2         # 等主接口真实分类的预算，超时走静态分类快路
@@ -150,10 +153,11 @@ class Spider(BaseSpider):
                          ("29", "直播"), ("30", "纪录片"))
     JN_STATIC_CLASSES = (("21", "电影"), ("22", "剧集"), ("25", "动漫"),
                          ("26", "综艺"), ("27", "短剧"), ("28", "漫剧"))
-    DETAIL_WAIT = 5.0
+    DETAIL_WAIT = 4.0
     DETAIL_MIN_EXTRA = 2      # 已有 2 个外源贡献线路即可早退
-    DETAIL_MIN_WAIT = 3.4     # 早退前至少等这么久，给慢源留齐活时间
+    DETAIL_MIN_WAIT = 2.4     # 早退前至少等这么久，给慢源留齐活时间
     DETAIL_CACHE_TTL = 300
+    DETAIL_PERSIST_TTL = 600  # 落盘详情缓存有效期（播放地址在播放时重解）
     MATCH_CACHE_TTL = 1800
     SEARCH_WAIT = 2.8
     HOME_WAIT = 3.0
@@ -1203,6 +1207,13 @@ class Spider(BaseSpider):
                 slot[tag] = (str(item.get("vod_id")), time.time())
                 if len(self._match_cache) > 200:
                     self._match_cache.pop(next(iter(self._match_cache)))
+                titles = getattr(self, "_seed_titles", None)
+                if titles is None:
+                    titles = self._seed_titles = {}
+                titles[self._wrap_vid(tag, item.get("vod_id"))] = (
+                    str(item.get("vod_name") or ""), _year(item.get("vod_year")))
+                if len(titles) > 300:
+                    titles.pop(next(iter(titles)))
         except Exception:
             pass
 
@@ -1284,6 +1295,67 @@ class Spider(BaseSpider):
                     return (t, rid)
         return None
 
+    def _detail_cache_key(self, outer_id):
+        return "k6_detail_" + hashlib.md5(str(outer_id).encode("utf-8")).hexdigest()
+
+    def _load_detail_cache(self, outer_id):
+        try:
+            fn = getattr(self, "getCache", None)
+            if not callable(fn):
+                return None
+            val = fn(self._detail_cache_key(outer_id))
+            if isinstance(val, str) and val.strip():
+                val = json.loads(val)
+            if isinstance(val, dict) and val.get("vod_play_url"):
+                if time.time() - float(val.get("_k6_ts") or 0) < self.DETAIL_PERSIST_TTL:
+                    val.pop("_k6_ts", None)
+                    return val
+        except Exception:
+            pass
+        return None
+
+    def _save_detail_cache(self, outer_id, vod):
+        try:
+            fn = getattr(self, "setCache", None)
+            if callable(fn):
+                payload = dict(vod)
+                payload["_k6_ts"] = time.time()
+                fn(self._detail_cache_key(outer_id),
+                   json.dumps(payload, ensure_ascii=False))
+                # 同步落盘片名表：杀进程后从历史/收藏点进详情也能播种并发。
+                titles = self._load_seed_titles()
+                titles[outer_id] = [str(vod.get("vod_name") or ""),
+                                    _year(vod.get("vod_year"))]
+                if len(titles) > 300:
+                    titles.pop(next(iter(titles)))
+                fn("k6_seed_titles", json.dumps(titles, ensure_ascii=False))
+        except Exception:
+            pass
+
+    def _load_seed_titles(self):
+        cached = getattr(self, "_seed_titles_persist", None)
+        if cached is not None:
+            return cached
+        titles = {}
+        try:
+            fn = getattr(self, "getCache", None)
+            if callable(fn):
+                val = fn("k6_seed_titles")
+                if isinstance(val, str) and val.strip():
+                    val = json.loads(val)
+                if isinstance(val, dict):
+                    titles = val
+        except Exception:
+            titles = {}
+        self._seed_titles_persist = titles
+        return titles
+
+    def _load_seed_title(self, outer_id):
+        ent = self._load_seed_titles().get(outer_id)
+        if isinstance(ent, (list, tuple)) and ent and ent[0]:
+            return (str(ent[0]), str(ent[1]) if len(ent) > 1 else "")
+        return None
+
     def detailContent(self, ids):
         raw = ids[0] if isinstance(ids, (list, tuple)) and ids else ids
         tag, raw_id = self._unwrap_vid(raw)
@@ -1294,57 +1366,144 @@ class Spider(BaseSpider):
             cached = self._detail_cache.get(outer_id)
             if cached and time.time() - cached[0] < self.DETAIL_CACHE_TTL:
                 return {"list": [dict(cached[1])]}
+        persisted = self._load_detail_cache(outer_id)
+        if persisted is not None:
+            with self._cache_lock:
+                self._detail_cache[outer_id] = (time.time(), dict(persisted))
+            return {"list": [dict(persisted)]}
 
-        primary = self._get_detail(tag, raw_id)
-        if not primary:
-            # 主源详情偶发失败不整页空白：重试一次，仍失败则按搜索缓存
-            # 里的片名去其他源找同一部剧顶上。
-            time.sleep(0.5)
-            primary = self._get_detail(tag, raw_id)
-        if not primary:
-            title = self._title_for_id(outer_id)
-            if title:
-                primary = self._rescue_detail(tag, title)
-                if primary:
-                    tag, raw_id = primary
-                    primary = self._get_detail(tag, raw_id)
-        if not primary:
-            return {"list": []}
-        self._seed_match(tag, dict(primary, vod_id=raw_id))
-        title = str(primary.get("vod_name") or "")
-        mkey = (_norm_title(title), _year(primary.get("vod_year")))
-        jobs = []
+        # 主源详情与跨源取数并发：播种命中的源不等主源直接取详情，
+        # 需要搜索的源等主源片名（有界等待）再搜，整页不再串行排队。
+        started = time.time()
+        self._ensure_all(_SOURCE_ORDER, wait=0.5)
+        hint = (getattr(self, "_seed_titles", {}).get(outer_id)
+                or self._load_seed_title(outer_id) or ("", ""))
+        hint_key = (_norm_title(hint[0]), hint[1]) if hint[0] else None
+        primary_box = {}
+        primary_done = threading.Event()
+        def fetch_primary():
+            try:
+                p = self._get_detail(tag, raw_id)
+                if not p:
+                    time.sleep(0.5)
+                    p = self._get_detail(tag, raw_id)
+                primary_box["p"] = p
+            finally:
+                primary_done.set()
+        threading.Thread(target=fetch_primary, daemon=True).start()
+        results = {}
+        results_lock = threading.Lock()
+        def lookup(other):
+            # 播种命中：跳过搜索直取详情，与主源并发。
+            keys = [k for k in (hint_key,) if k]
+            ent = None
+            with self._cache_lock:
+                for k in keys:
+                    ent = self._match_cache.get(k, {}).get(other)
+                    if not ent and k[1]:
+                        ent = self._match_cache.get((k[0], ""), {}).get(other)
+                    if ent:
+                        break
+            if ent and time.time() - ent[1] < self.MATCH_CACHE_TTL:
+                if not ent[0]:
+                    return None
+                got = self._get_detail(other, ent[0])
+                if got:
+                    return got
+            # 需要搜索：有播种片名时直接搜（不等主源），无播种才等主源片名。
+            if hint[0]:
+                title = hint[0]
+                primary = {"vod_name": hint[0], "vod_year": hint[1]}
+                mkey = hint_key
+            else:
+                primary_done.wait(max(0.0, started + 4.5 - time.time()))
+                primary = primary_box.get("p")
+                if not primary:
+                    return None
+                title = str(primary.get("vod_name") or "")
+                mkey = (_norm_title(title), _year(primary.get("vod_year")))
+            with self._cache_lock:
+                ent = self._match_cache.get(mkey, {}).get(other)
+                if not ent and mkey[1]:
+                    ent = self._match_cache.get((mkey[0], ""), {}).get(other)
+            if ent and time.time() - ent[1] < self.MATCH_CACHE_TTL:
+                if not ent[0]:
+                    return None
+                got = self._get_detail(other, ent[0])
+                if got:
+                    return got
+            sr = self._call(other, "searchContent", title, True, "1")
+            match = self._find_match(primary, (sr or {}).get("list", []) if isinstance(sr, dict) else [])
+            with self._cache_lock:
+                slot = self._match_cache.setdefault(mkey, {})
+                slot[other] = (str(match.get("vod_id") or "") if match else "", time.time())
+                if len(self._match_cache) > 200:
+                    self._match_cache.pop(next(iter(self._match_cache)))
+            if not match:
+                return None
+            return self._get_detail(other, match.get("vod_id"))
+        threads = []
         for other in _SOURCE_ORDER:
             if other == tag:
                 continue
-            def lookup(other=other):
-                # 跨源匹配缓存：片名→各源条目 id 稳定，命中时跳过搜索直取详情。
-                with self._cache_lock:
-                    ent = self._match_cache.get(mkey, {}).get(other)
-                    if not ent and mkey[1]:
-                        ent = self._match_cache.get((mkey[0], ""), {}).get(other)
-                if ent and time.time() - ent[1] < self.MATCH_CACHE_TTL:
-                    if not ent[0]:
-                        return None
-                    got = self._get_detail(other, ent[0])
-                    if got:
-                        return got
-                sr = self._call(other, "searchContent", title, True, "1")
-                match = self._find_match(primary, (sr or {}).get("list", []) if isinstance(sr, dict) else [])
-                with self._cache_lock:
-                    slot = self._match_cache.setdefault(mkey, {})
-                    slot[other] = (str(match.get("vod_id") or "") if match else "", time.time())
-                    if len(self._match_cache) > 200:
-                        self._match_cache.pop(next(iter(self._match_cache)))
-                if not match:
-                    return None
-                return self._get_detail(other, match.get("vod_id"))
-            jobs.append((other, lookup))
-        self._ensure_all(_SOURCE_ORDER, wait=5.0)
-        extra = self._fanout_early(jobs, self.DETAIL_WAIT,
-                                   self.DETAIL_MIN_EXTRA, self.DETAIL_MIN_WAIT)
+            def run(other=other):
+                try:
+                    value = lookup(other)
+                except Exception:
+                    value = None
+                with results_lock:
+                    results[other] = value
+            th = threading.Thread(target=run, daemon=True)
+            th.start()
+            threads.append(th)
+        # 等主源：主源慢（后端抖动）而外源详情已到时，3 秒后把最快的外源
+        # 详情提升为主详情出页，不让单个慢后端拖住整页。
+        primary = None
+        while time.time() < started + 6.0:
+            if primary_done.is_set():
+                primary = primary_box.get("p")
+                break
+            with results_lock:
+                ready = {k: v for k, v in results.items() if isinstance(v, dict)}
+            if ready and time.time() - started >= 3.0:
+                for cand in sorted(ready, key=lambda t: self.PLAY_RANK.get(t, 9)):
+                    primary = ready[cand]
+                    tag = cand
+                    primary_box["p"] = primary
+                    primary_done.set()
+                    break
+                break
+            time.sleep(0.1)
+        if primary is None and primary_done.is_set():
+            primary = primary_box.get("p")
+        if not primary:
+            # 主源详情偶发失败不整页空白：按片名去其他源找同一部剧顶上。
+            title = hint[0] or self._title_for_id(outer_id)
+            if title:
+                rescued = self._rescue_detail(tag, title)
+                if rescued:
+                    tag, raw_id = rescued
+                    primary = self._get_detail(tag, raw_id)
+        if not primary:
+            return {"list": []}
+        self._seed_match(tag, dict(primary, vod_id=str(primary.get("vod_id") or raw_id)))
+        # 等跨源结果：已有 2 个外源且满早退门槛即出，慢源不拖整页；
+        # 主源晚到时给跨源结果多留 1.2 秒收尾。
+        extras_deadline = max(started + self.DETAIL_WAIT, time.time() + 1.2)
+        while time.time() < extras_deadline:
+            with results_lock:
+                got_n = sum(1 for v in results.values() if isinstance(v, dict))
+            if got_n >= self.DETAIL_MIN_EXTRA and time.time() - started >= self.DETAIL_MIN_WAIT:
+                break
+            if all(not th.is_alive() for th in threads):
+                break
+            time.sleep(0.1)
+        with results_lock:
+            extra = dict(results)
         details = [(tag, primary)]
         for other in _SOURCE_ORDER:
+            if other == tag:
+                continue
             d = extra.get(other)
             if isinstance(d, dict):
                 details.append((other, d))
@@ -1378,6 +1537,7 @@ class Spider(BaseSpider):
             for x in lines)
         with self._cache_lock:
             self._detail_cache[outer_id] = (time.time(), dict(vod))
+        self._save_detail_cache(outer_id, vod)
         return {"list": [vod]}
 
     @classmethod
