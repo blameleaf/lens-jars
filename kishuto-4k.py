@@ -31,6 +31,11 @@ import time
 import zlib
 import difflib
 import traceback
+import sys as _sys
+try:
+    _sys.setrecursionlimit(250)
+except Exception:
+    pass
 
 try:
     from base.spider import Spider as BaseSpider
@@ -101,6 +106,20 @@ def _valid_play_result(r):
     if u.startswith(("http://tk:", "https://tk:")) or "获取失败" in u:
         return False
     return True
+
+def _safe(default):
+    def deco(fn):
+        def wrap(self, *a, **kw):
+            try:
+                return fn(self, *a, **kw)
+            except BaseException:
+                try:
+                    return default(self, *a, **kw) if callable(default) else default
+                except BaseException:
+                    return None
+        return wrap
+    return deco
+
 
 class Spider(BaseSpider):
     NAME = "Kishuto六源聚合"
@@ -230,6 +249,23 @@ class Spider(BaseSpider):
             except Exception:
                 self._warm_thread = None
         return None
+
+
+    def _home_fallback(self):
+        try:
+            cached = self._load_home_cache()
+            if cached:
+                return cached
+        except BaseException:
+            pass
+        try:
+            raw = [(self.HOT_TID, "热门推荐")] + [(t, self.DISPLAY_NAMES.get(n, n)) for t, n in self.STATIC_CLASSES if n != "直播"]
+            classes = [{"type_id": t, "type_name": n} for t, n in raw]
+            if classes:
+                return {"class": classes, "list": []}
+        except BaseException:
+            pass
+        return {"class": [], "list": []}
 
     def _wait_warm(self, timeout=3.0):
         # 只等主接口分类路径预热完成，不等其余源的搜索探活。
@@ -853,6 +889,7 @@ class Spider(BaseSpider):
                 return maj_id, "电影" if actor_real else "单集类"
         return maj_id, ""
 
+    @_safe(lambda self, *a, **kw: self._home_fallback())
     def homeContent(self, filter=False):
         # 咕噜作为主线路：首页分类以咕噜为准并置顶「热门推荐」聚合分类，
         # 不在分类名前追加线路来源名称。咕噜为空回退河豚、再回退橘汁；
@@ -1043,6 +1080,7 @@ class Spider(BaseSpider):
             self._hot_cache = (time.time(), cards)
         return cards
 
+    @_safe({"list": []})
     def homeVideoContent(self):
         # 封顶：推荐位用不了上百条，多了只会拖慢壳侧逐卡富化。
         cards = self._hot_cards()[:self.HOME_VIDEO_CAP]
@@ -1173,6 +1211,7 @@ class Spider(BaseSpider):
         except Exception:
             pass
 
+    @_safe({"list": [], "page": 1, "pagecount": 1, "limit": 0, "total": 0})
     def categoryContent(self, tid, pg, filter=False, extend=None):
         tag, raw_tid = self._unwrap_cat(tid)
         if raw_tid == self.HOT_TID:
@@ -1266,6 +1305,7 @@ class Spider(BaseSpider):
             self._prefetch_details(out["list"])
         return out
 
+    @_safe({"list": []})
     def searchContent(self, key, quick=False, pg="1"):
         self._ensure_all(_SOURCE_ORDER, wait=0.5)
         kw = str(key or "").strip()
@@ -1488,6 +1528,7 @@ class Spider(BaseSpider):
             return (str(ent[0]), str(ent[1]) if len(ent) > 1 else "")
         return None
 
+    @_safe({"list": []})
     def detailContent(self, ids):
         raw = ids[0] if isinstance(ids, (list, tuple)) and ids else ids
         tag, raw_id = self._unwrap_vid(raw)
@@ -1855,6 +1896,7 @@ class Spider(BaseSpider):
             out.append(x)
         return out
 
+    @_safe({"parse": 0, "playUrl": "", "url": ""})
     def playerContent(self, flag, id, vipFlags=None):
         payload = self._unwrap_play(id)
         if not payload:
