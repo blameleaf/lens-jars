@@ -122,9 +122,14 @@ class Spider(BaseSpider):
     # 排序、播放地址先探活再上屏（死链自动换线）、伪装 m3u8 走本地代理
     # 还原播放列表、伪装 MP4 补扩展名标记。主线路换咕噜（分类对齐、
     # 解析快），首页新增「热门推荐」聚合分类；咕噜为空回退河豚、再回退橘汁。
+    # v9 (2026-12-08): 首页加载兜底——主接口初始化封顶不阻塞、成功分类
+    # 落盘缓存（壳侧缓存接口，跨进程有效）、冷启动先出缓存分类后台刷新、
+    # 回退链全程限时，杜绝首页一直转圈加载不出来。
     MAIN_TAG = "gg"
     FALLBACK_TAG = "ht"
     HOME_BUDGET = 2.2         # 等主接口真实分类的预算，超时走静态分类快路
+    HOME_DEADLINE = 7.0       # homeContent 总时长上限，超时交缓存分类
+    HOME_CACHE_KEY = "k6_home_classes_v9"
     CAT_CACHE_TTL = 300
     HOME_VIDEO_CAP = 48
     HOT_TID = "__hot__"
@@ -137,6 +142,12 @@ class Spider(BaseSpider):
     # 咕噜静态分类（与实测一致），真实分类慢时快路出首屏用。
     STATIC_CLASSES = (("1", "电影"), ("2", "电视剧"), ("3", "综艺"),
                       ("4", "动漫"), ("5", "短剧"), ("60", "直播"))
+    # 回退源静态分类（快路用，探活对齐后出首屏）。
+    HT_STATIC_CLASSES = (("21", "电影"), ("22", "剧集"), ("25", "动漫"),
+                         ("26", "综艺"), ("27", "短剧"), ("28", "漫剧"),
+                         ("29", "直播"), ("30", "纪录片"))
+    JN_STATIC_CLASSES = (("21", "电影"), ("22", "剧集"), ("25", "动漫"),
+                         ("26", "综艺"), ("27", "短剧"), ("28", "漫剧"))
     DETAIL_WAIT = 5.0
     DETAIL_MIN_EXTRA = 2      # 已有 2 个外源贡献线路即可早退
     DETAIL_MIN_WAIT = 3.4     # 早退前至少等这么久，给慢源留齐活时间
@@ -218,27 +229,61 @@ class Spider(BaseSpider):
                 pass
 
     def _ensure_main(self):
-        # 主接口首次请求要付初始化成本（咕噜首调约 3.5s、河豚 boot+RSA
-        # 约 2.5s），且源内无锁：多线程同时首调会重复初始化。这里只做
-        # 一次，预热线程与首屏请求共享结果。
-        if self._main_ensured.is_set():
+        self._ensure_source(self.MAIN_TAG, wait=3.0)
+
+    def _ensure_all(self, tags, wait=5.0):
+        # 并行等各源单飞初始化，避免 fanout 线程各自串行等初始化超时。
+        end = time.time() + wait
+        threads = []
+        for tag in tags:
+            if tag in ("gg", "ht", "jn"):
+                th = threading.Thread(target=self._ensure_source,
+                                      args=(tag, wait), daemon=True)
+                th.start()
+                threads.append(th)
+        for th in threads:
+            th.join(max(0.0, end - time.time()))
+
+    def _ensure_source(self, tag, wait=6.0):
+        # 每源初始化单飞：首次调用（咕噜拉配置、河豚 boot+RSA、橘汁发现
+        # 域名）只由一个后台线程完成，其余调用等它（有界等待）而不是
+        # 并发首调——并发首调会让源内初始化竞态、整批返回空。
+        events = getattr(self, "_src_init_events", None)
+        if events is None:
+            events = self._src_init_events = {}
+            self._src_init_lock = threading.Lock()
+            self._src_init_local = threading.local()
+        ev = events.get(tag)
+        if ev is None:
+            with self._src_init_lock:
+                ev = events.get(tag)
+                if ev is None:
+                    ev = events[tag] = threading.Event()
+                    th = threading.Thread(target=self._init_source, args=(tag, ev), daemon=True)
+                    th.start()
+        if getattr(self._src_init_local, "tag", None) == tag:
             return
-        with self._ensure_lock:
-            if self._main_ensured.is_set():
-                return
-            try:
-                ob = self._source(self.MAIN_TAG)
-                fn = getattr(ob, "_ensure", None)
-                if callable(fn):
-                    fn()
-                else:
-                    # 无握手方法的源：用一次首页请求完成初始化并缓存结果。
-                    data = self._call(self.MAIN_TAG, "homeContent", False)
-                    if isinstance(data, dict) and _as_list(data.get("class")):
-                        self._home_cache[self.MAIN_TAG] = (time.time(), data)
-            except Exception:
-                pass
+        ev.wait(wait)
+        if tag == self.MAIN_TAG and ev.is_set():
             self._main_ensured.set()
+
+    def _init_source(self, tag, ev):
+        self._src_init_local.tag = tag
+        try:
+            ob = self._source(tag)
+            fn = getattr(ob, "_ensure", None)
+            if callable(fn):
+                fn()
+            data = self._call_raw(tag, "homeContent", False)
+            if isinstance(data, dict) and _as_list(data.get("class")):
+                self._home_cache[tag] = (time.time(), data)
+        except Exception:
+            pass
+        finally:
+            self._src_init_local.tag = None
+            ev.set()
+            if tag == self.MAIN_TAG:
+                self._main_ensured.set()
 
     def _home_fetch(self, tag, filter=False):
         # 单飞：同一源的首页请求合并为一次，预热与首屏共享。
@@ -289,7 +334,7 @@ class Spider(BaseSpider):
             if tag == self.MAIN_TAG and not self._main_ensured.is_set():
                 # 等主接口初始化，但不无限等：初始化慢时分类请求先行
                 # （源内会自行完成初始化，至多重复一次发现成本）。
-                self._main_ensured.wait(1.5)
+                self._main_ensured.wait(1.0)
             data = self._call(tag, "categoryContent", tid, pg, filter, ext)
             if cacheable and isinstance(data, dict) and _as_list(data.get("list")):
                 self._cat_result_cache[(tag, str(tid))] = (time.time(), data)
@@ -394,6 +439,12 @@ class Spider(BaseSpider):
                 return None
 
     def _call(self, tag, method, *args):
+        # 需初始化的源先等单飞初始化完成（有界等待），避免并发首调竞态。
+        if tag in ("gg", "ht", "jn"):
+            self._ensure_source(tag, wait=6.0)
+        return self._call_raw(tag, method, *args)
+
+    def _call_raw(self, tag, method, *args):
         ob = self._source(tag)
         if ob is None:
             return None
@@ -614,6 +665,20 @@ class Spider(BaseSpider):
                 jobs = [(t, (lambda t=t: self._cat_fetch(tag, t, 1, False, {})))
                         for t in pending]
                 got_round = self._fanout(jobs, 1.6)
+                # fanout 超时不丢在途结果：分类请求线程仍在跑并回填缓存，
+                # 短暂轮询缓存等它们落地，避免把「慢」误判成「死」。
+                poll_end = time.time() + 2.0
+                while time.time() < poll_end:
+                    missing = [t for t in pending
+                               if not (isinstance(got_round.get(t), dict)
+                                       and _as_list(got_round[t].get("list")))]
+                    if not missing:
+                        break
+                    for t in missing:
+                        hit = self._cat_result_cache.get((tag, t))
+                        if hit and _as_list(hit[1].get("list")):
+                            got_round[t] = hit[1]
+                    time.sleep(0.2)
                 still_empty = []
                 for t in pending:
                     data = got_round.get(t)
@@ -773,25 +838,63 @@ class Spider(BaseSpider):
 
     def homeContent(self, filter=False):
         # 咕噜作为主线路：首页分类以咕噜为准并置顶「热门推荐」聚合分类，
-        # 不在分类名前追加线路来源名称。咕噜为空回退河豚、再回退橘汁。
+        # 不在分类名前追加线路来源名称。咕噜为空回退河豚、再回退橘汁；
+        # 全程限时，任何情况下不让首页一直转圈：超时交落盘缓存的分类。
+        start = time.time()
+        # 每条回退路径各自限时，主接口慢不得饿死回退源。
+        caps = {self.MAIN_TAG: start + 6.5, self.FALLBACK_TAG: start + 9.5,
+                "jn": start + 11.5}
+        cached = None if filter else self._load_home_cache()
         for tag in (self.MAIN_TAG, self.FALLBACK_TAG, "jn"):
-            got = self._home_from(tag, filter)
+            got = self._home_from(tag, filter, caps[tag], cached)
             if got is not None:
+                if not filter:
+                    self._save_home_cache(got)
                 return got
+        if cached is not None:
+            return cached
         return {"class": [], "filters": {}}
 
-    def _home_from(self, tag, filter=False):
+    def _load_home_cache(self):
+        # 壳侧持久缓存中的上次成功分类（跨进程有效），冷启动兜底出首屏。
+        try:
+            fn = getattr(self, "getCache", None)
+            if not callable(fn):
+                return None
+            val = fn(self.HOME_CACHE_KEY)
+            if isinstance(val, str) and val.strip():
+                val = json.loads(val)
+            if isinstance(val, dict) and _as_list(val.get("class")):
+                return {"class": val["class"], "filters": val.get("filters") or {}}
+        except Exception:
+            pass
+        return None
+
+    def _save_home_cache(self, got):
+        try:
+            fn = getattr(self, "setCache", None)
+            if callable(fn):
+                fn(self.HOME_CACHE_KEY, json.dumps(got, ensure_ascii=False))
+        except Exception:
+            pass
+
+    def _home_from(self, tag, filter=False, deadline=None, cached=None):
         data = None
-        if tag == self.MAIN_TAG and not filter:
-            # 快路：真实分类在预算内回来就用真实的；超时先用静态分类+
-            # 探活对齐出首屏，真实分类在后台继续拉并缓存，下次刷新即全量。
+        if not filter:
+            # 快路：真实分类在预算内回来就用真实的；主接口超时先出落盘
+            # 缓存分类（后台继续刷新缓存），无缓存时走静态分类+探活对齐。
             box = {}
             th = threading.Thread(target=lambda: box.__setitem__("d", self._home_fetch(tag, False)), daemon=True)
             th.start()
-            th.join(self.HOME_BUDGET)
+            budget = self.HOME_BUDGET if tag == self.MAIN_TAG else 1.2
+            if deadline is not None:
+                budget = max(0.2, min(budget, deadline - time.time()))
+            th.join(budget)
             data = box.get("d")
             if not (isinstance(data, dict) and _as_list(data.get("class"))):
-                return self._home_static(tag)
+                if tag == self.MAIN_TAG and cached is not None:
+                    return cached
+                return self._home_static(tag, deadline)
         else:
             data = self._home_fetch(tag, filter)
         if not (isinstance(data, dict) and _as_list(data.get("class"))):
@@ -831,19 +934,29 @@ class Spider(BaseSpider):
             filters[hot] = []
         return {"class": classes, "filters": filters} if classes else None
 
-    def _home_static(self, tag):
+    def _home_static(self, tag, deadline=None):
         # 静态分类快路：探活对齐保证分区内容不串，探活结果同时填满分区缓存；
-        # 探活全空（主接口真挂了）则返回 None，由 homeContent 回退下一源。
-        raw_classes = [(self.HOT_TID, "热门推荐")] + [
-            (t, self.DISPLAY_NAMES.get(n, n)) for t, n in self.STATIC_CLASSES]
+        # 探活全空（该源真挂了）则返回 None，由 homeContent 回退下一源。
+        static_map = {self.MAIN_TAG: self.STATIC_CLASSES,
+                      "ht": self.HT_STATIC_CLASSES,
+                      "jn": self.JN_STATIC_CLASSES}
+        base = static_map.get(tag)
+        if not base:
+            return None
+        raw_classes = [(t, self.DISPLAY_NAMES.get(n, n)) for t, n in base]
+        if tag == self.MAIN_TAG:
+            raw_classes = [(self.HOT_TID, "热门推荐")] + raw_classes
+        # 先等该源初始化落地（受路径时限约束），探活才不会把慢当死。
+        if deadline is not None:
+            self._ensure_source(tag, wait=max(0.5, deadline - time.time() - 2.5))
         corrected = self._corrected_classes(raw_classes, tag)
         # 探活无任何证据时先等主接口初始化完成再探一轮（初始化竞态下
-        # 首轮分类请求可能全空），仍无证据才交回退路径。
+        # 首轮分类请求可能全空），仍无证据才交回退路径；全程受总时限约束。
         alive = any(
             (hit := self._cat_result_cache.get((tag, t))) and _as_list(hit[1].get("list"))
             for t, _ in raw_classes)
-        if not alive:
-            self._main_ensured.wait(4.0)
+        if not alive and (deadline is None or time.time() + 2.5 < deadline):
+            self._main_ensured.wait(2.0)
             corrected = self._corrected_classes(raw_classes, tag)
             alive = any(
                 (hit := self._cat_result_cache.get((tag, t))) and _as_list(hit[1].get("list"))
@@ -920,8 +1033,8 @@ class Spider(BaseSpider):
             first_items = _as_list(data.get("list")) if isinstance(data, dict) else []
             if not first_items and time.time() - last > 60:
                 self._cat_retried[(tag, raw_tid)] = time.time()
-                self._wait_warm(2.0)
-                for delay in (0.2, 0.5):
+                self._wait_warm(0.8)
+                for delay in (0.3,):
                     try:
                         time.sleep(delay)
                     except Exception:
@@ -951,6 +1064,7 @@ class Spider(BaseSpider):
         return out
 
     def searchContent(self, key, quick=False, pg="1"):
+        self._ensure_all(_SOURCE_ORDER, wait=4.0)
         kw = str(key or "").strip()
         try:
             page = max(1, int(pg or 1))
@@ -1075,6 +1189,33 @@ class Spider(BaseSpider):
                             "eps": eps})
         return out
 
+    def _title_for_id(self, outer_id):
+        with self._cache_lock:
+            caches = list(self._search_cache.values())
+        for _, data in caches:
+            for item in _as_list((data or {}).get("list")):
+                if isinstance(item, dict) and str(item.get("vod_id") or "") == outer_id:
+                    return str(item.get("vod_name") or "")
+        return ""
+
+    def _rescue_detail(self, dead_tag, title):
+        # 在其他源搜索同名条目，返回 (tag, raw_id) 供详情顶替。
+        self._ensure_all(_SOURCE_ORDER, wait=4.0)
+        jobs = [(t, (lambda t=t: self._call(t, "searchContent", title, True, "1")))
+                for t in _SOURCE_ORDER if t != dead_tag]
+        got = self._fanout(jobs, 4.0)
+        fake = {"vod_name": title}
+        for t in _SOURCE_ORDER:
+            sr = got.get(t)
+            if not isinstance(sr, dict):
+                continue
+            match = self._find_match(fake, _as_list(sr.get("list")))
+            if match:
+                rid = str(match.get("vod_id") or "")
+                if rid:
+                    return (t, rid)
+        return None
+
     def detailContent(self, ids):
         raw = ids[0] if isinstance(ids, (list, tuple)) and ids else ids
         tag, raw_id = self._unwrap_vid(raw)
@@ -1087,6 +1228,18 @@ class Spider(BaseSpider):
                 return {"list": [dict(cached[1])]}
 
         primary = self._get_detail(tag, raw_id)
+        if not primary:
+            # 主源详情偶发失败不整页空白：重试一次，仍失败则按搜索缓存
+            # 里的片名去其他源找同一部剧顶上。
+            time.sleep(0.5)
+            primary = self._get_detail(tag, raw_id)
+        if not primary:
+            title = self._title_for_id(outer_id)
+            if title:
+                primary = self._rescue_detail(tag, title)
+                if primary:
+                    tag, raw_id = primary
+                    primary = self._get_detail(tag, raw_id)
         if not primary:
             return {"list": []}
         self._seed_match(tag, dict(primary, vod_id=raw_id))
@@ -1119,6 +1272,7 @@ class Spider(BaseSpider):
                     return None
                 return self._get_detail(other, match.get("vod_id"))
             jobs.append((other, lookup))
+        self._ensure_all(_SOURCE_ORDER, wait=5.0)
         extra = self._fanout_early(jobs, self.DETAIL_WAIT,
                                    self.DETAIL_MIN_EXTRA, self.DETAIL_MIN_WAIT)
         details = [(tag, primary)]
