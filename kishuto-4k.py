@@ -1071,26 +1071,70 @@ class Spider(BaseSpider):
         return False
 
     def _hot_cards(self):
-        # 热门推荐聚合列表：六源推荐去重（直播条目剔除），缓存复用，
-        # 供首页推荐位与「热门推荐」分类共用。
+        # 热门推荐聚合列表：以主接口校正后的 电影/剧集/动漫/综艺 四个分类
+        # 第一页交错合并为主（保证不混短剧），再补其它源推荐中类型明确非
+        # 短剧/漫剧的条目。供首页推荐位与「热门推荐」分类共用。
         hit = self._hot_cache
         if hit and time.time() - hit[0] < self.HOT_CACHE_TTL and hit[1]:
             return hit[1]
-        jobs = [(t, lambda t=t: self._call(t, "homeVideoContent"))
-                for t in _SOURCE_ORDER]
-        got = self._fanout_early(jobs, self.HOME_WAIT, 3, 1.2)
         out = []
-        for tag in _SOURCE_ORDER:
-            data = got.get(tag)
-            if isinstance(data, dict):
-                for item in _as_list(data.get("list")):
-                    if isinstance(item, dict) and self._is_short_item(tag, item):
-                        continue
-                    if isinstance(item, dict) and not self._is_live_item(item):
+        # 主接口四分类第一页（走校正映射，拿不到校正时用静态 id）
+        try:
+            raw_classes = [(t, n) for t, n in self.STATIC_CLASSES if n != "直播"]
+            corrected = self._corrected_classes(raw_classes, self.MAIN_TAG)
+            want = {"电影", "剧集", "动漫", "综艺"}
+            jobs = []
+            for call_tid, name, orig_tid in corrected:
+                if self._canon_cat(name) in want:
+                    jobs.append((name, (lambda t=orig_tid: self._cat_fetch(self.MAIN_TAG, t, 1, False, {}))))
+            got = self._fanout(jobs, 3.0)
+            pools = []
+            for name, _ in jobs:
+                data = got.get(name)
+                items = [x for x in _as_list(data.get("list")) if isinstance(x, dict)] if isinstance(data, dict) else []
+                pools.append(items)
+            # 交错合并：每轮各分类取 2 条
+            idx = 0
+            while True:
+                progressed = False
+                for items in pools:
+                    for item in items[idx:idx+2]:
+                        progressed = True
+                        if self._is_live_item(item):
+                            continue
+                        self._seed_match(self.MAIN_TAG, item)
+                        x = dict(item)
+                        x["vod_id"] = self._wrap_vid(self.MAIN_TAG, x.get("vod_id"))
+                        out.append(x)
+                idx += 2
+                if not progressed or len(out) >= 60:
+                    break
+        except Exception:
+            pass
+        # 其它源推荐补充：只收类型名明确且非短剧/漫剧/直播的条目
+        try:
+            jobs = [(t, lambda t=t: self._call(t, "homeVideoContent"))
+                    for t in _SOURCE_ORDER if t != self.MAIN_TAG]
+            got = self._fanout_early(jobs, self.HOME_WAIT, 2, 1.2)
+            for tag in _SOURCE_ORDER:
+                if tag == self.MAIN_TAG:
+                    continue
+                data = got.get(tag)
+                if isinstance(data, dict):
+                    for item in _as_list(data.get("list")):
+                        if not isinstance(item, dict):
+                            continue
+                        tn = str(item.get("type_name") or "")
+                        if not tn or "短剧" in tn or "漫剧" in tn:
+                            continue
+                        if self._is_live_item(item):
+                            continue
                         self._seed_match(tag, item)
                         x = dict(item)
                         x["vod_id"] = self._wrap_vid(tag, x.get("vod_id"))
                         out.append(x)
+        except Exception:
+            pass
         cards = self._dedupe_cards(out)
         if cards:
             self._hot_cache = (time.time(), cards)
