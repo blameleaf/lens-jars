@@ -1057,6 +1057,23 @@ class Spider(BaseSpider):
         return {"class": classes, "filters": filters} if classes else None
 
 
+
+    def _is_long_short(self, item):
+        # 剧集池里混入的长集数短剧：备注「更新至第N集/全N集」且 N>=60。
+        # 动漫池不走此判定（调用方仅对剧集池条目使用时才有意义，
+        # 这里按备注判定，动漫长集数会被误伤，故仅当类型名不含动漫时生效）。
+        try:
+            tn = str(item.get("type_name") or "")
+            if "动漫" in tn or "动画" in tn:
+                return False
+            r = str(item.get("vod_remarks") or "")
+            m = re.search(r"(\d+)\s*集", r)
+            if m and int(m.group(1)) >= 60:
+                return True
+        except Exception:
+            pass
+        return False
+
     def _is_short_item(self, tag, item):
         # 热门推荐/Hero 池剔除短剧漫剧：按类型名与主接口短剧分类 id 判定，
         # 判定不了的保留（宁可多留，不可误杀正常剧集）。
@@ -1102,12 +1119,14 @@ class Spider(BaseSpider):
                         progressed = True
                         if self._is_live_item(item):
                             continue
+                        if self._is_long_short(item):
+                            continue
                         self._seed_match(self.MAIN_TAG, item)
                         x = dict(item)
                         x["vod_id"] = self._wrap_vid(self.MAIN_TAG, x.get("vod_id"))
                         out.append(x)
                 idx += 2
-                if not progressed or len(out) >= 60:
+                if not progressed or len(out) >= 24:
                     break
         except Exception:
             pass
@@ -1135,7 +1154,7 @@ class Spider(BaseSpider):
                         out.append(x)
         except Exception:
             pass
-        cards = self._dedupe_cards(out)
+        cards = self._dedupe_cards(out)[:24]
         if cards:
             self._hot_cache = (time.time(), cards)
         return cards
