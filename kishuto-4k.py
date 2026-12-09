@@ -157,7 +157,7 @@ class Spider(BaseSpider):
     FALLBACK_TAG = "ht"
     HOME_BUDGET = 2.2         # 等主接口真实分类的预算，超时走静态分类快路
     HOME_DEADLINE = 7.0       # homeContent 总时长上限，超时交缓存分类
-    HOME_CACHE_KEY = "k6_home_classes_v9"
+    HOME_CACHE_KEY = "k6_home_classes_v14"
     CAT_CACHE_TTL = 300
     HOME_VIDEO_CAP = 48
     HOT_TID = "__hot__"
@@ -683,7 +683,7 @@ class Spider(BaseSpider):
         tag = tag or self.MAIN_TAG
         key = (tag, tuple(t for t, _ in raw_classes))
         now = time.time()
-        if self._cat_cache and self._cat_cache[0] == key and now - self._cat_cache_at < 1800:
+        if self._cat_cache and self._cat_cache[0] == key and now - self._cat_cache_at < 600:
             return list(self._cat_cache[1])
         targets = [(t, n) for t, n in raw_classes
                    if self._canon_cat(n) in self._VOD_CATS]
@@ -712,10 +712,10 @@ class Spider(BaseSpider):
                     break
                 jobs = [(t, (lambda t=t: self._cat_fetch(tag, t, 1, False, {})))
                         for t in pending]
-                got_round = self._fanout(jobs, 1.6)
+                got_round = self._fanout(jobs, 3.0)
                 # fanout 超时不丢在途结果：分类请求线程仍在跑并回填缓存，
                 # 短暂轮询缓存等它们落地，避免把「慢」误判成「死」。
-                poll_end = time.time() + 2.0
+                poll_end = time.time() + 3.5
                 while time.time() < poll_end:
                     missing = [t for t in pending
                                if not (isinstance(got_round.get(t), dict)
@@ -746,7 +746,7 @@ class Spider(BaseSpider):
                 data = got.get(t)
                 items = _as_list(data.get("list")) if isinstance(data, dict) else []
                 probe_jobs.append((t, (lambda t=t, items=items: self._probe_tid(t, items, tag))))
-            probe_got = self._fanout(probe_jobs, 1.2)
+            probe_got = self._fanout(probe_jobs, 2.0)
             for t, _ in targets:
                 res = probe_got.get(t)
                 if isinstance(res, tuple) and len(res) == 2:
@@ -1056,6 +1056,20 @@ class Spider(BaseSpider):
             filters[wrapped] = self._static_filters(call_tid)
         return {"class": classes, "filters": filters} if classes else None
 
+
+    def _is_short_item(self, tag, item):
+        # 热门推荐/Hero 池剔除短剧漫剧：按类型名与主接口短剧分类 id 判定，
+        # 判定不了的保留（宁可多留，不可误杀正常剧集）。
+        try:
+            tn = str(item.get("type_name") or "")
+            if "短剧" in tn or "漫剧" in tn:
+                return True
+            if tag == self.MAIN_TAG and str(item.get("type_id") or "") == "5":
+                return True
+        except Exception:
+            pass
+        return False
+
     def _hot_cards(self):
         # 热门推荐聚合列表：六源推荐去重（直播条目剔除），缓存复用，
         # 供首页推荐位与「热门推荐」分类共用。
@@ -1070,6 +1084,8 @@ class Spider(BaseSpider):
             data = got.get(tag)
             if isinstance(data, dict):
                 for item in _as_list(data.get("list")):
+                    if isinstance(item, dict) and self._is_short_item(tag, item):
+                        continue
                     if isinstance(item, dict) and not self._is_live_item(item):
                         self._seed_match(tag, item)
                         x = dict(item)
