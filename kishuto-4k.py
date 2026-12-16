@@ -176,9 +176,14 @@ class Spider(BaseSpider):
                          ("29", "直播"), ("30", "纪录片"))
     JN_STATIC_CLASSES = (("21", "电影"), ("22", "剧集"), ("25", "动漫"),
                          ("26", "综艺"), ("27", "短剧"), ("28", "漫剧"))
-    DETAIL_WAIT = 2.8
+    # v17（2026-12-16 发布）：2.8/1.2 → 2.0/0.8。动漫冷进实测骨架
+    # 9-12s，detailContent 的 extras 地板是串行段之一：主源快回但外源 0 贡献时
+    # 旧口径硬等满 2.8s 才出页。降到 2.0s 地板、已有 1 个外源时 0.8s 即可早退；
+    # 慢源线路靠 _complete_detail 后台重建缓存补齐（重开即全），首屏线路数
+    # 可能少 1-2 条慢源线路，换首屏快 0.4-0.8s。发布前需真机对账线路数。
+    DETAIL_WAIT = 2.0
     DETAIL_MIN_EXTRA = 1      # 已有 1 个外源贡献线路即可早退
-    DETAIL_MIN_WAIT = 1.2     # 早退前至少等这么久，给慢源留齐活时间
+    DETAIL_MIN_WAIT = 0.8     # 早退前至少等这么久，给慢源留齐活时间
     SECTION_PERSIST_TTL = 1800  # 分区第一页落盘缓存有效期
     PREFETCH_TOP = 5            # 列表出现时后台预取详情的条数
     DETAIL_CACHE_TTL = 300
@@ -1741,7 +1746,8 @@ class Spider(BaseSpider):
         self._seed_match(tag, dict(primary, vod_id=str(primary.get("vod_id") or raw_id)))
         # 等跨源结果：已有 2 个外源且满早退门槛即出，慢源不拖整页；
         # 主源晚到时给跨源结果多留 1.2 秒收尾。
-        extras_deadline = max(started + self.DETAIL_WAIT, time.time() + 1.2)
+        extras_deadline = max(started + self.DETAIL_WAIT,
+                              time.time() + self.DETAIL_MIN_WAIT)
         while time.time() < extras_deadline:
             with results_lock:
                 got_n = sum(1 for v in results.values() if isinstance(v, dict))
