@@ -1,0 +1,15 @@
+{
+ "fetched_at": "2026-12-18T11:34:35Z",
+ "ok": [
+  "calendar",
+  "rank",
+  "rank_p2",
+  "rank_p3",
+  "rank_cat",
+  "movie",
+  "movie_p2",
+  "ova",
+  "ova_p2"
+ ],
+ "failed": []
+}
