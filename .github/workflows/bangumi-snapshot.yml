@@ -1,0 +1,38 @@
+name: bangumi-snapshot
+
+# Lens Bangumi 静态快照通道：用户网络封 api.bgm.tv / workers.dev 时，
+# App 改读 raw.githubusercontent.com/blameleaf/lens-jars/main/bangumi/*.json。
+# 每 6 小时抓一次真实 API 数据提交回仓库；抓取失败保留旧快照不覆盖。
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bangumi-snapshot
+  cancel-in-progress: false
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch Bangumi sections
+        run: python scripts/bangumi_snapshot.py
+      - name: Commit snapshot if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add bangumi/
+          if git diff --cached --quiet; then
+            echo "no change"
+          else
+            git commit -m "bangumi snapshot $(date -u +%Y-%m-%dT%H:%MZ)"
+            git push
+          fi
