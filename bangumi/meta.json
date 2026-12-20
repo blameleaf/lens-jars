@@ -1,15 +1,42 @@
 {
- "fetched_at": "2026-12-18T11:34:35Z",
+ "fetched_at": "2026-12-20T16:29:14Z",
  "ok": [
   "calendar",
   "rank",
   "rank_p2",
   "rank_p3",
   "rank_cat",
+  "hot",
+  "daily",
+  "original",
+  "school",
+  "comedy",
+  "fantasy",
+  "yuri",
+  "short",
   "movie",
   "movie_p2",
   "ova",
   "ova_p2"
  ],
- "failed": []
+ "failed": [],
+ "counts": {
+  "calendar": 114,
+  "rank": 20,
+  "rank_p2": 20,
+  "rank_p3": 20,
+  "rank_cat": 20,
+  "hot": 60,
+  "daily": 40,
+  "original": 40,
+  "school": 40,
+  "comedy": 40,
+  "fantasy": 40,
+  "yuri": 40,
+  "short": 40,
+  "movie": 20,
+  "movie_p2": 20,
+  "ova": 20,
+  "ova_p2": 20
+ }
 }
