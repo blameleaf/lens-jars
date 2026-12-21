@@ -10,8 +10,8 @@ empty shell.
 
 Sections (play49, 2026-12-21: reference dropdown has 16 categories):
 - calendar / rank..rank_p5 / rank_cat: GET, items slimmed (see slim()).
-- hot: POST /v0/search/subjects sort=heat (all-time), 90 items.
-- Dropdown genres, 60 items each, in reference order after hot:
+- hot: POST /v0/search/subjects sort=heat (all-time), 100 items.
+- Dropdown genres, 100 items each, in reference order after hot:
   daily 日常 / original 原创 / school 校园 / comedy 搞笑 (meta 喜剧) /
   fantasy 奇幻 / yuri 百合 / romance 恋爱 / mystery 悬疑 /
   harem 后宫 / mecha 机战 via meta_tags (verified non-empty 2026-12-21);
@@ -20,9 +20,9 @@ Sections (play49, 2026-12-21: reference dropdown has 16 categories):
   plus a client-side required-tag check (tag search alone is polluted:
   tag=偶像 rank-sorted tops with 蓝色恐惧 which has no 偶像 tag).
 - short （短篇）: meta_tags=短片 merged with tag=泡面番， deduped,
-  rank-sorted, 60 items.
-- movie / ova: 60 items in the main file (App slices the whole table),
-  plus _p2/_p3 20-item splits kept for older App pagination.
+  rank-sorted, 100 items.
+- movie / ova: 100 items in the main file (App slices the whole table),
+  plus _p2.._p5 20-item splits kept for older App pagination.
 - Items are slimmed to the fields Lens parses; infobox alone was ~55%
   of file size and slowed phone-side parsing for zero display value.
 
@@ -57,6 +57,10 @@ GET_TARGETS = {
     "rank_p4": "/v0/subjects?type=2&sort=rank&limit=20&offset=60",
     "rank_p5": "/v0/subjects?type=2&sort=rank&limit=20&offset=80",
     "rank_cat": "/v0/subjects?type=2&cat=1&sort=rank&limit=20&offset=0",
+    "rank_cat_p2": "/v0/subjects?type=2&cat=1&sort=rank&limit=20&offset=20",
+    "rank_cat_p3": "/v0/subjects?type=2&cat=1&sort=rank&limit=20&offset=40",
+    "rank_cat_p4": "/v0/subjects?type=2&cat=1&sort=rank&limit=20&offset=60",
+    "rank_cat_p5": "/v0/subjects?type=2&cat=1&sort=rank&limit=20&offset=80",
 }
 
 RANK_FILTER = {"rank": [">=1", "<=20000"]}
@@ -78,22 +82,22 @@ def _tag(tag):
 
 SEARCH_TARGETS = {
     "hot": ({"keyword": "", "sort": "heat",
-             "filter": {"type": [2], "nsfw": False}}, 90, 100, None),
-    "daily": (_meta("日常"), 60, 100, None),
-    "original": (_meta("原创"), 60, 100, None),
-    "school": (_meta("校园"), 60, 100, None),
-    "comedy": (_meta("喜剧"), 60, 100, None),
-    "fantasy": (_meta("奇幻"), 60, 100, None),
-    "yuri": (_meta("百合"), 60, 100, None),
-    "romance": (_meta("恋爱"), 60, 100, None),
-    "mystery": (_meta("悬疑"), 60, 100, None),
-    "passion": (_tag("热血"), 60, 100, {"热血"}),
-    "harem": (_meta("后宫"), 60, 100, None),
-    "mecha": (_meta("机战"), 60, 100, None),
-    "lightnovel": (_tag("轻小说改"), 60, 100, {"轻改", "轻小说改"}),
-    "idol": (_tag("偶像"), 60, 100, {"偶像"}),
-    "healing": (_tag("治愈"), 60, 100, {"治愈", "治愈系"}),
-    "isekai": (_tag("异世界"), 60, 100, {"异世界"}),
+             "filter": {"type": [2], "nsfw": False}}, 100, 100, None),
+    "daily": (_meta("日常"), 100, 100, None),
+    "original": (_meta("原创"), 100, 100, None),
+    "school": (_meta("校园"), 100, 100, None),
+    "comedy": (_meta("喜剧"), 100, 100, None),
+    "fantasy": (_meta("奇幻"), 100, 100, None),
+    "yuri": (_meta("百合"), 100, 100, None),
+    "romance": (_meta("恋爱"), 100, 100, None),
+    "mystery": (_meta("悬疑"), 100, 100, None),
+    "passion": (_tag("热血"), 100, 100, {"热血"}),
+    "harem": (_meta("后宫"), 100, 100, None),
+    "mecha": (_meta("机战"), 100, 100, None),
+    "lightnovel": (_tag("轻小说改"), 100, 100, {"轻改", "轻小说改"}),
+    "idol": (_tag("偶像"), 100, 100, {"偶像"}),
+    "healing": (_tag("治愈"), 100, 100, {"治愈", "治愈系"}),
+    "isekai": (_tag("异世界"), 100, 100, {"异世界"}),
 }
 
 SHORT_BODIES = [
@@ -224,7 +228,7 @@ def collect_search(body, want, min_total, required_tags=None):
 
 def collect_subjects(cat, want, min_total):
     items, seen, offset, total = [], set(), 0, None
-    while len(items) < want and offset < 400:
+    while len(items) < want and offset < 600:
         page = fetch_json(
             f"{BASE}/v0/subjects?type=2&cat={cat}&sort=rank&limit=50&offset={offset}")
         total = page.get("total", total)
@@ -304,43 +308,47 @@ def main():
     try:  # short: meta 短片 + tag 泡面番 merged, deduped, rank-sorted
         merged, seen = [], set()
         for body in SHORT_BODIES:
-            items, _ = collect_search(body, 90, 100)
+            items, _ = collect_search(body, 150, 100)
             for item in items:
                 if item.get("id") not in seen:
                     seen.add(item.get("id"))
                     merged.append(item)
-        items = by_rank(merged)[:60]
+        items = by_rank(merged)[:100]
         source = ("POST /v0/search/subjects meta_tags=短片 + tag=泡面番 merged "
                   "dedup rank-sort filtered nsfw/future/total>=100")
         record("short", source, section_data(items, len(merged)), len(items))
     except Exception as e:  # noqa: BLE001
         failed.append(f"short: {e}")
 
-    try:  # movie: cat=3 rank-sorted, total>=500, main 60 + 20-splits
-        items, total = collect_subjects(cat=3, want=60, min_total=500)
+    try:  # movie: cat=3 rank-sorted, total>=500, main 100 + 20-splits
+        items, total = collect_subjects(cat=3, want=100, min_total=500)
         source = (f"GET {BASE}/v0/subjects?type=2&cat=3&sort=rank "
                   "filtered nsfw/future/total>=500")
         record("movie", source, section_data(items, total), len(items))
         record("movie_p2", source, section_data(items[20:40], total), len(items[20:40]))
         record("movie_p3", source, section_data(items[40:60], total), len(items[40:60]))
+        record("movie_p4", source, section_data(items[60:80], total), len(items[60:80]))
+        record("movie_p5", source, section_data(items[80:100], total), len(items[80:100]))
     except Exception as e:  # noqa: BLE001
         failed.append(f"movie: {e}")
 
-    try:  # ova: cat=2 rank-sorted + tag=OAD merged, total>=500, main 60
-        base_items, total = collect_subjects(cat=2, want=90, min_total=500)
-        oad_items, _ = collect_search(OAD_BODY, 60, 500)
+    try:  # ova: cat=2 rank-sorted + tag=OAD merged, total>=500, main 100
+        base_items, total = collect_subjects(cat=2, want=140, min_total=500)
+        oad_items, _ = collect_search(OAD_BODY, 80, 500)
         merged, seen = [], set()
         for item in base_items + oad_items:
             if item.get("id") not in seen:
                 seen.add(item.get("id"))
                 merged.append(item)
-        items = by_rank(merged)[:60]
+        items = by_rank(merged)[:100]
         source = (f"GET {BASE}/v0/subjects?type=2&cat=2&sort=rank + "
                   "POST search tag=OAD merged dedup rank-sort "
                   "filtered nsfw/future/total>=500")
         record("ova", source, section_data(items, total), len(items))
         record("ova_p2", source, section_data(items[20:40], total), len(items[20:40]))
         record("ova_p3", source, section_data(items[40:60], total), len(items[40:60]))
+        record("ova_p4", source, section_data(items[60:80], total), len(items[60:80]))
+        record("ova_p5", source, section_data(items[80:100], total), len(items[80:100]))
     except Exception as e:  # noqa: BLE001
         failed.append(f"ova: {e}")
 
