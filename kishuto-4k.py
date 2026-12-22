@@ -14,8 +14,9 @@ Design:
   - Aggregated IDs are namespaced and base64url encoded.
   - Details are cross-matched by title/year; episode play IDs are routed back
     to the exact source and original line.
-  - Quality trimming, same-source folding, episode drift filtering, missing
-    episode filling, and bounded playback fallback are handled centrally.
+  - v19: every upstream line is kept (no quality caps, folding or episode
+    filtering); only exact duplicates are removed. Bounded playback
+    fallback is handled centrally.
 
 No external Python package is required by this wrapper. Individual sources
 retain their own optional-dependency fallbacks.
@@ -123,10 +124,11 @@ def _safe(default):
 
 class Spider(BaseSpider):
     NAME = "Kishuto六源聚合"
+    # v19 起线路不裁剪：以下上限/补集常量保留仅为兼容，不再参与过滤。
     MAX_4K = 12
     MAX_1080_WHEN_HAS_4K = 4
     MAX_1080_WHEN_NO_4K = 5
-    FILL_MISSING = True
+    FILL_MISSING = False
     FILL_MAX_MISSING_RATIO = 0.70
     # v2 (2026-12-07): 详情提速——跨源 fanout 早退、匹配缓存、后台预热。
     # v3 (2026-12-07): 首页分类自愈——橘汁分类 id 与内容错位（电影显剧集、
@@ -1553,7 +1555,7 @@ class Spider(BaseSpider):
         return None
 
     def _detail_cache_key(self, outer_id):
-        return "k6_detail_v18_" + hashlib.md5(str(outer_id).encode("utf-8")).hexdigest()
+        return "k6_detail_v19_" + hashlib.md5(str(outer_id).encode("utf-8")).hexdigest()
 
     def _load_detail_cache(self, outer_id):
         try:
@@ -1864,115 +1866,23 @@ class Spider(BaseSpider):
                 self.PLAY_RANK.get(tag, 9), name.lower())
 
     def _trim_and_align(self, lines):
-        # 首先移除明确剔除档与空线路；保留未知线路，避免名称规则误杀。
-        lines = [x for x in lines if x.get("eps") and x.get("tier", 2) >= 0]
-        # 同名同源同首集的真正重复才去重；同名不同源仍保留。
+        # v19（2026-12-22）：源里所有规定线路都显现。取消画质裁剪
+        # （MAX_4K/1080 上限）、同源折叠、2K/低清剔除、集数众数过滤、
+        # 分桶对齐与补集；上游返回多少条 vod_play_from 就保留多少条，
+        # 只删完全相同的真重复（同源+同原始名+集表 episode code 全同）。
+        # 排序只影响顺序不删线；同名线路加序号区分，避免壳折叠 tab。
         seen, unique = set(), []
         for x in lines:
-            sig = (x["tag"], x["raw_name"], len(x["eps"]), x["eps"][0][1])
-            if sig not in seen:
-                seen.add(sig)
-                unique.append(x)
-        lines = sorted(unique, key=self._line_sort)
-        four = [x for x in lines if x["tier"] == 0]
-        cand1080 = [x for x in lines if x["tier"] == 1]
-        low = [x for x in lines if x["tier"] == 2]
-
-        # 同一来源的 1080 线路只留排序靠前的一条。
-        folded, seen_src = [], set()
-        for x in cand1080:
-            if x["tag"] in seen_src:
+            if not x.get("eps"):
                 continue
-            seen_src.add(x["tag"])
-            folded.append(x)
-
-        if four:
-            picked = folded[:self.MAX_1080_WHEN_HAS_4K]
-        else:
-            picked = folded[:self.MAX_1080_WHEN_NO_4K]
-        # 保底：片帝与咕噜的 H.264/1080 线在 4K 全部不兼容时仍有意义。
-        for tag in ("pd", "gg"):
-            item = next((x for x in cand1080 if x["tag"] == tag), None)
-            if item and item not in picked:
-                if len(picked) >= (self.MAX_1080_WHEN_HAS_4K if four
-                                   else self.MAX_1080_WHEN_NO_4K):
-                    picked = picked[:-1]
-                picked.append(item)
-
-        if four:
-            lines = four[:self.MAX_4K] + picked
-        elif picked:
-            lines = picked
-        else:
-            lines = low[:1]
-
-        if not lines:
-            lines = sorted([x for x in unique if x["tier"] >= 0],
-                           key=self._line_sort)[:3]
-
-        # 按集数众数过滤明显串片/合集；只在至少 3 条线路时启用。
-        if len(lines) >= 3:
-            counts = {}
-            for x in lines:
-                counts[len(x["eps"])] = counts.get(len(x["eps"]), 0) + 1
-            mode_n, votes = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[0]
-            if mode_n >= 2:
-                kept = []
-                for x in lines:
-                    n = len(x["eps"])
-                    if n > mode_n * 10:
-                        continue
-                    if n < mode_n * 0.5 and n < mode_n - 2:
-                        continue
-                    if n > mode_n:
-                        x = dict(x)
-                        x["eps"] = [e for e in x["eps"] if e[2] <= mode_n] or x["eps"][:mode_n]
-                    kept.append(x)
-                if kept:
-                    lines = kept
-
-        # 分桶对齐：短剧/电影、短季、常规剧集、长剧分开比较，避免跨季误删。
-        buckets = {}
-        for x in lines:
-            n = len(x["eps"])
-            b = 0 if n <= 1 else (1 if n <= 16 else (2 if n <= 40 else 3))
-            buckets.setdefault(b, []).append(x)
-        aligned = []
-        for b in sorted(buckets):
-            group = buckets[b]
-            mx = max(len(x["eps"]) for x in group)
-            floor = max(1, min(mx - 1, int(mx * 0.8)))
-            kept = [x for x in group if len(x["eps"]) >= floor]
-            aligned.extend(kept or group)
-
-        # 按集序号补集。只对集数缺失比例不超过 70% 的线路进行。
-        if self.FILL_MISSING and len(aligned) >= 2:
-            target = max((len(x["eps"]) for x in aligned), default=0)
-            if target > 1:
-                pool = {}
-                for x in sorted(aligned, key=lambda z: z["tier"]):
-                    for ep in x["eps"]:
-                        pool.setdefault(ep[2], ep)
-                filled = []
-                for x in aligned:
-                    have = {e[2] for e in x["eps"]}
-                    missing = [i for i in range(1, target + 1) if i not in have]
-                    if missing and x["eps"] and len(missing) <= target * self.FILL_MAX_MISSING_RATIO:
-                        eps = list(x["eps"])
-                        for i in missing:
-                            if i in pool:
-                                pos = next((j for j,e in enumerate(eps) if e[2] > i), len(eps))
-                                eps.insert(pos, pool[i])
-                        if len(eps) > len(x["eps"]):
-                            x = dict(x)
-                            x["name"] += "·补"
-                            x["eps"] = eps
-                    filled.append(x)
-                aligned = filled
-
-        # 名称唯一化；避免壳把同名线路折叠成一个 tab。
+            sig = (x["tag"], x["raw_name"],
+                   tuple(ep[1] for ep in x["eps"]))
+            if sig in seen:
+                continue
+            seen.add(sig)
+            unique.append(x)
         used, out = {}, []
-        for x in sorted(aligned, key=self._line_sort):
+        for x in sorted(unique, key=self._line_sort):
             nm = x["name"]
             n = used.get(nm, 0)
             used[nm] = n + 1
