@@ -1862,7 +1862,9 @@ class Spider(BaseSpider):
         name, tag = line["name"], line["tag"]
         tier = line["tier"]
         cloud = 1 if any(k in name for k in self.CLOUD_KEYS) else 0
-        return (tier, cloud if tier == 0 else 0,
+        # v19: 2K(tier=-1) 不再剔除，排序排在 4K 后、1080 前。
+        rank = {0: 0, -1: 1, 1: 2, 2: 3}.get(tier, 2)
+        return (rank, cloud if tier == 0 else 0,
                 self.PLAY_RANK.get(tag, 9), name.lower())
 
     def _trim_and_align(self, lines):
