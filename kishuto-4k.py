@@ -176,14 +176,15 @@ class Spider(BaseSpider):
                          ("29", "直播"), ("30", "纪录片"))
     JN_STATIC_CLASSES = (("21", "电影"), ("22", "剧集"), ("25", "动漫"),
                          ("26", "综艺"), ("27", "短剧"), ("28", "漫剧"))
-    # v17（2026-12-16 发布）：2.8/1.2 → 2.0/0.8。动漫冷进实测骨架
-    # 9-12s，detailContent 的 extras 地板是串行段之一：主源快回但外源 0 贡献时
-    # 旧口径硬等满 2.8s 才出页。降到 2.0s 地板、已有 1 个外源时 0.8s 即可早退；
-    # 慢源线路靠 _complete_detail 后台重建缓存补齐（重开即全），首屏线路数
-    # 可能少 1-2 条慢源线路，换首屏快 0.4-0.8s。发布前需真机对账线路数。
-    DETAIL_WAIT = 2.0
-    DETAIL_MIN_EXTRA = 1      # 已有 1 个外源贡献线路即可早退
-    DETAIL_MIN_WAIT = 0.8     # 早退前至少等这么久，给慢源留齐活时间
+    # v18（2026-12-22 发布）：线路一次出全。v12-v16 的 2.8s/v17 的 2.0s
+    # 截断慢上游（咕噜/小山/米诺），面板只剩十几条且每轮波动，用户拍板
+    # 改回全量版 7.0s 上限且取消 1 个外源早退：等全部跨源线程结束或满
+    # 7.0s（自 detailContent 起算）才返回，快源齐活时仍提前出页不硬等；
+    # 代价是慢源在场时详情首出最长约 7s，换线路一次出全不缩水。
+    # 详情落盘缓存键升 v18，旧截断档不再命中。
+    DETAIL_WAIT = 7.0
+    DETAIL_MIN_EXTRA = 5      # 全部外源贡献才早退（实际靠线程全结束退出）
+    DETAIL_MIN_WAIT = 0.0     # 不再设早退地板，截止只认 DETAIL_WAIT
     SECTION_PERSIST_TTL = 1800  # 分区第一页落盘缓存有效期
     PREFETCH_TOP = 5            # 列表出现时后台预取详情的条数
     DETAIL_CACHE_TTL = 300
@@ -1552,7 +1553,7 @@ class Spider(BaseSpider):
         return None
 
     def _detail_cache_key(self, outer_id):
-        return "k6_detail_" + hashlib.md5(str(outer_id).encode("utf-8")).hexdigest()
+        return "k6_detail_v18_" + hashlib.md5(str(outer_id).encode("utf-8")).hexdigest()
 
     def _load_detail_cache(self, outer_id):
         try:
