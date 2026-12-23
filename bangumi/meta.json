@@ -1,5 +1,5 @@
 {
- "fetched_at": "2026-12-23T11:11:46Z",
+ "fetched_at": "2026-12-23T14:11:32Z",
  "ok": [
   "calendar",
   "rank",
@@ -27,20 +27,13 @@
   "lightnovel",
   "idol",
   "healing",
-  "isekai",
-  "short",
-  "movie",
-  "movie_p2",
-  "movie_p3",
-  "movie_p4",
-  "movie_p5",
-  "ova",
-  "ova_p2",
-  "ova_p3",
-  "ova_p4",
-  "ova_p5"
+  "isekai"
  ],
- "failed": [],
+ "failed": [
+  "short: urllib: The read operation timed out; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
+  "movie: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
+  "ova: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n"
+ ],
  "counts": {
   "calendar": 114,
   "rank": 20,
@@ -68,17 +61,6 @@
   "lightnovel": 100,
   "idol": 100,
   "healing": 100,
-  "isekai": 100,
-  "short": 100,
-  "movie": 100,
-  "movie_p2": 20,
-  "movie_p3": 20,
-  "movie_p4": 20,
-  "movie_p5": 20,
-  "ova": 100,
-  "ova_p2": 20,
-  "ova_p3": 20,
-  "ova_p4": 20,
-  "ova_p5": 20
+  "isekai": 100
  }
 }
