@@ -1,44 +1,45 @@
 {
- "fetched_at": "2026-12-23T04:11:57Z",
+ "fetched_at": "2026-12-23T07:20:25Z",
  "ok": [
   "calendar",
   "rank",
   "rank_p2",
-  "rank_p3",
-  "school"
+  "rank_cat_p4",
+  "idol",
+  "healing"
  ],
  "failed": [
+  "rank_p3: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
   "rank_p4: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
-  "rank_p5: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
+  "rank_p5: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
   "rank_cat: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
   "rank_cat_p2: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
-  "rank_cat_p3: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
-  "rank_cat_p4: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
+  "rank_cat_p3: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
   "rank_cat_p5: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
   "hot: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
-  "daily: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
-  "original: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
-  "comedy: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
+  "daily: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
+  "original: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
+  "school: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
+  "comedy: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
   "fantasy: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
   "yuri: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
-  "romance: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
-  "mystery: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
-  "passion: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
+  "romance: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
+  "mystery: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
+  "passion: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
   "harem: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
   "mecha: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
   "lightnovel: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
-  "idol: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
-  "healing: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
-  "isekai: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
-  "short: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
+  "isekai: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
+  "short: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n",
   "movie: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n",
-  "ova: urllib: None; curl: curl: (28) Operation timed out after 30002 milliseconds with 0 bytes received\n"
+  "ova: urllib: None; curl: curl: (28) Operation timed out after 30001 milliseconds with 0 bytes received\n"
  ],
  "counts": {
   "calendar": 114,
   "rank": 20,
   "rank_p2": 20,
-  "rank_p3": 20,
-  "school": 100
+  "rank_cat_p4": 20,
+  "idol": 100,
+  "healing": 100
  }
 }
