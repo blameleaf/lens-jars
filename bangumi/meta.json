@@ -1,5 +1,5 @@
 {
- "fetched_at": "2026-12-31T13:12:04Z",
+ "fetched_at": "2026-12-31T16:12:01Z",
  "ok": [
   "calendar",
   "rank",
@@ -42,7 +42,7 @@
  ],
  "failed": [],
  "counts": {
-  "calendar": 114,
+  "calendar": 86,
   "rank": 20,
   "rank_p2": 20,
   "rank_p3": 20,
